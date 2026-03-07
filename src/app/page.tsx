@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { signIn, signOut, useSession } from "next-auth/react";
 
 /* ===================== TYPES ===================== */
 type Task = {
@@ -8,7 +9,7 @@ type Task = {
   text: string;
   done: boolean;
   minutes?: number;
-  lockedByUser?: boolean; // datum-lås (Fas 1)
+  lockedByUser?: boolean; // date lock (manual move)
 };
 type DayPlan = { dateISO: string; tasks: Task[] };
 
@@ -18,6 +19,7 @@ type Exam = {
   examDateISO: string; // YYYY-MM-DD
   goalsText: string;
   plan: DayPlan[];
+  baselinePlan?: DayPlan[]; // <-- NEW: last generated baseline (for reset)
   currentWeekStartISO: string; // Monday ISO
   minutesPerStudyDay: number;
   restDaysPerWeek: 0 | 1 | 2 | 3;
@@ -90,17 +92,18 @@ function isISOInRange(iso: string, startISO: string, endISO: string) {
   const b = fromISODateLocal(endISO).getTime();
   return x >= a && x <= b;
 }
-function formatSwedishDayShort(iso: string) {
+
+function formatDayShort(iso: string) {
   const d = fromISODateLocal(iso);
-  const weekday = new Intl.DateTimeFormat("sv-SE", { weekday: "short" }).format(d);
-  const day = new Intl.DateTimeFormat("sv-SE", { day: "2-digit" }).format(d);
-  return `${weekday} ${day}`;
+  return new Intl.DateTimeFormat("en-US", { weekday: "short", day: "2-digit" }).format(d);
 }
+
 function weekLabel(weekStartISO: string) {
   const start = fromISODateLocal(weekStartISO);
   const endISO = addDaysLocal(weekStartISO, 6);
   const end = fromISODateLocal(endISO);
 
+  // ISO week number calc
   const tmp = new Date(start.getTime());
   tmp.setHours(0, 0, 0, 0);
   tmp.setDate(tmp.getDate() + 3 - ((tmp.getDay() + 6) % 7));
@@ -111,23 +114,23 @@ function weekLabel(weekStartISO: string) {
       ((tmp.getTime() - week1.getTime()) / (24 * 60 * 60 * 1000) - 3 + ((week1.getDay() + 6) % 7)) / 7
     );
 
-  const startStr = new Intl.DateTimeFormat("sv-SE", { day: "2-digit", month: "short" }).format(start);
-  const endStr = new Intl.DateTimeFormat("sv-SE", { day: "2-digit", month: "short" }).format(end);
-  return `v.${weekNo} • ${startStr} – ${endStr}`;
+  const startStr = new Intl.DateTimeFormat("en-US", { day: "2-digit", month: "short" }).format(start);
+  const endStr = new Intl.DateTimeFormat("en-US", { day: "2-digit", month: "short" }).format(end);
+  return `W${weekNo} • ${startStr} – ${endStr}`;
 }
 
 /* ===================== REST DAYS ===================== */
 function isRestDay(iso: string, restDaysPerWeek: 0 | 1 | 2 | 3) {
   const wd = getWeekday(iso); // 0=Sun..6=Sat
   if (restDaysPerWeek === 0) return false;
-  if (restDaysPerWeek === 1) return wd === 0; // Sön
-  if (restDaysPerWeek === 2) return wd === 0 || wd === 6; // Lör+Sön
-  return wd === 0 || wd === 6 || wd === 3; // Ons+Lör+Sön
+  if (restDaysPerWeek === 1) return wd === 0; // Sun
+  if (restDaysPerWeek === 2) return wd === 0 || wd === 6; // Sat+Sun
+  return wd === 0 || wd === 6 || wd === 3; // Wed+Sat+Sun
 }
 
 /**
- * Sista studiedagen = sista dag före provet som inte är vilodag.
- * Om provet är idag eller om det inte finns en studiedag innan → returnerar null.
+ * Last study day = last day before exam that is not a rest day.
+ * If exam is today or no study day exists -> null.
  */
 function getLastStudyISO(plan: DayPlan[], restDaysPerWeek: 0 | 1 | 2 | 3, examISO: string): string | null {
   const examIdx = plan.findIndex((d) => d.dateISO === examISO);
@@ -156,14 +159,14 @@ function parseGoals(text: string) {
 
 function estimateMinutes(text: string): number {
   const s = text.trim();
-  if (s.startsWith("Plugga:")) return 25;
-  if (s.startsWith("Repetera:")) return 15;
+  if (s.startsWith("Study:")) return 25;
+  if (s.startsWith("Review:")) return 15;
   if (s.startsWith("Mini-quiz:")) return 10;
   if (s.startsWith("Setup:")) return 10;
-  if (s.startsWith("Sammanfattning:") || s === "Sammanfattning (1 sida)") return 20;
-  if (s.startsWith("Snabbtest:") || s === "Snabbtest (egna frågor)") return 15;
-  if (s.startsWith("Svagheter:")) return 15;
-  if (s.startsWith("OBS:")) return 0;
+  if (s.startsWith("Summary:") || s === "Summary (1 page)") return 20;
+  if (s.startsWith("Quick test:") || s === "Quick test (your own questions)") return 15;
+  if (s.startsWith("Weak spots:")) return 15;
+  if (s.startsWith("NOTE:")) return 0;
   return 15;
 }
 function withMinutes(task: Task): Task {
@@ -190,9 +193,9 @@ function computeMinutesForPlan(plan: DayPlan[]) {
 
 /* ===================== WEAKNESS ===================== */
 function extractTopic(text: string): string | null {
-  if (text.startsWith("Plugga:")) return text.slice("Plugga:".length).trim();
-  if (text.startsWith("Repetera:")) {
-    const rest = text.slice("Repetera:".length).trim();
+  if (text.startsWith("Study:")) return text.slice("Study:".length).trim();
+  if (text.startsWith("Review:")) {
+    const rest = text.slice("Review:".length).trim();
     return rest.split(" (")[0].trim();
   }
   return null;
@@ -218,9 +221,9 @@ function computeWeaknessFromExistingPlan(goals: string[], existingPlan: DayPlan[
 /* ===================== TASK KIND + HELPERS ===================== */
 function taskKind(text: string): "focus" | "rep" | "extra" | "protected" {
   const s = text.trim();
-  if (s.startsWith("Plugga:")) return "focus";
-  if (s.startsWith("Repetera:")) return "rep";
-  if (s.startsWith("Sammanfattning") || s.startsWith("Snabbtest") || s.startsWith("Svagheter:") || s.startsWith("OBS:"))
+  if (s.startsWith("Study:")) return "focus";
+  if (s.startsWith("Review:")) return "rep";
+  if (s.startsWith("Summary:") || s.startsWith("Quick test:") || s.startsWith("Weak spots:") || s.startsWith("NOTE:"))
     return "protected";
   return "extra";
 }
@@ -235,7 +238,7 @@ function dayLockedMinutes(day: DayPlan) {
 function removeObsNotes(plan: DayPlan[]) {
   return plan.map((d) => ({
     ...d,
-    tasks: d.tasks.filter((t) => !t.text.trim().startsWith("OBS:")).map(withMinutes),
+    tasks: d.tasks.filter((t) => !t.text.trim().startsWith("NOTE:")).map(withMinutes),
   }));
 }
 
@@ -250,7 +253,6 @@ function collectLockedTasks(oldPlan: DayPlan[]): LockedItem[] {
     }
   }
 
-  // de-dupe på id (inte text)
   const seen = new Set<string>();
   const uniq: LockedItem[] = [];
   for (const it of out) {
@@ -322,7 +324,6 @@ function placeLockedTasksIntoPlan(opts: {
 
     const day = plan[placeIdx];
 
-    // undvik dubletter
     if (day.tasks.some((t) => t.id === item.task.id)) continue;
 
     const task: Task = withMinutes({
@@ -332,7 +333,6 @@ function placeLockedTasksIntoPlan(opts: {
       lockedByUser: true,
     });
 
-    // lägg efter focus/rep, före extra
     const insertAt = (() => {
       const tasks = day.tasks;
       let k = 0;
@@ -352,30 +352,26 @@ function placeLockedTasksIntoPlan(opts: {
 
 /* ===================== PLAN NORMALIZER (HARD RULES) ===================== */
 /**
- * Hårdregler:
- * - provdagen ska alltid vara tom
- * - sista studiedagen ska vara lätt och låst från dump
- * - vilodagar ska inte innehålla tasks
- * - max 1 mini-quiz per dag
+ * Hard rules:
+ * - exam day always empty
+ * - last study day is light and protected
+ * - rest days have no tasks
+ * - max 1 mini-quiz per day
  */
-function normalizePlan(opts: {
-  plan: DayPlan[];
-  examISO: string;
-  restDaysPerWeek: 0 | 1 | 2 | 3;
-}): DayPlan[] {
+function normalizePlan(opts: { plan: DayPlan[]; examISO: string; restDaysPerWeek: 0 | 1 | 2 | 3 }): DayPlan[] {
   const { examISO, restDaysPerWeek } = opts;
   const plan = opts.plan.map((d) => ({ ...d, tasks: d.tasks.map(withMinutes) }));
 
-  // 1) vilodagar tomma
+  // 1) rest days empty
   for (const d of plan) {
     if (isRestDay(d.dateISO, restDaysPerWeek)) d.tasks = [];
   }
 
-  // 2) provdagen tom
+  // 2) exam day empty
   const examDay = plan.find((d) => d.dateISO === examISO);
   if (examDay) examDay.tasks = [];
 
-  // 3) max 1 mini-quiz per dag
+  // 3) max 1 mini-quiz per day
   for (const d of plan) {
     let seenQuiz = false;
     d.tasks = d.tasks.filter((t) => {
@@ -388,20 +384,20 @@ function normalizePlan(opts: {
     });
   }
 
-  // 4) sista studiedagen lätt (och tom på låsta grejer eftersom vi flyttar bort dem före normalize)
+  // 4) last study day light
   const lastStudyISO = getLastStudyISO(plan, restDaysPerWeek, examISO);
   if (lastStudyISO) {
     const last = plan.find((d) => d.dateISO === lastStudyISO);
     if (last) {
       last.tasks = [
-        withMinutes({ id: uid(), text: "Sammanfattning: skriv ner allt (kort + tydligt)", done: false }),
-        withMinutes({ id: uid(), text: "Snabbtest: gör egna frågor på hela området", done: false }),
-        withMinutes({ id: uid(), text: "Svagheter: fokusera på det som inte är avbockat", done: false }),
+        withMinutes({ id: uid(), text: "Summary: write everything down (short + clear)", done: false }),
+        withMinutes({ id: uid(), text: "Quick test: make your own questions for the whole topic", done: false }),
+        withMinutes({ id: uid(), text: "Weak spots: focus on what’s still unchecked", done: false }),
       ];
     }
   }
 
-  // 5) sortering
+  // 5) sort
   for (const d of plan) {
     d.tasks = d.tasks
       .map(withMinutes)
@@ -422,12 +418,7 @@ function normalizePlan(opts: {
 }
 
 /* ===================== BALANCING (NEVER INTO LAST STUDY / NEVER INTO EXAM DAY) ===================== */
-function findNextStudyDayIndex(
-  days: DayPlan[],
-  fromIndex: number,
-  maxIndex: number,
-  restDaysPerWeek: 0 | 1 | 2 | 3
-) {
+function findNextStudyDayIndex(days: DayPlan[], fromIndex: number, maxIndex: number, restDaysPerWeek: 0 | 1 | 2 | 3) {
   for (let j = fromIndex + 1; j <= maxIndex; j++) {
     if (!isRestDay(days[j].dateISO, restDaysPerWeek)) return j;
   }
@@ -455,7 +446,7 @@ function balancePlanMinutes(opts: {
   let movedRep = 0;
 
   const pickTaskToMoveBalanced = (tasks: Task[]) => {
-    // flytta aldrig låsta tasks
+    // never move locked tasks
     for (let idx = tasks.length - 1; idx >= 0; idx--) {
       if (tasks[idx].lockedByUser) continue;
       if (taskKind(tasks[idx].text) === "extra") return idx;
@@ -539,7 +530,7 @@ function enforceCapOrDrop(opts: {
     while (dayTotalMinutes(plan[i]) > capMinutesPerStudyDay && guard < 300) {
       guard++;
 
-      // 1) rep först (men aldrig låsta)
+      // 1) drop review first (never locked)
       let repIdx = plan[i].tasks.findIndex(
         (t) => !t.lockedByUser && taskKind(t.text) === "rep" && !t.text.includes("(extra)")
       );
@@ -550,7 +541,7 @@ function enforceCapOrDrop(opts: {
         continue;
       }
 
-      // 2) extra (men aldrig låsta)
+      // 2) drop extras (never locked)
       const extraIdx = plan[i].tasks.findIndex((t) => !t.lockedByUser && taskKind(t.text) === "extra");
       if (extraIdx !== -1) {
         plan[i].tasks.splice(extraIdx, 1);
@@ -572,13 +563,12 @@ function collectBacklogTasks(oldPlan: DayPlan[], todayISO: string): Task[] {
     if (!isBeforeISO(d.dateISO, todayISO)) continue;
     for (const t of d.tasks) {
       if (t.done) continue;
-      if (t.text.trim().startsWith("OBS:")) continue;
-      if (t.lockedByUser) continue; // låsta tasks ska inte bli backlog-problem
+      if (t.text.trim().startsWith("NOTE:")) continue;
+      if (t.lockedByUser) continue;
       out.push(withMinutes({ ...t, done: false }));
     }
   }
 
-  // de-dupe på id (inte text)
   const seen = new Set<string>();
   const unique: Task[] = [];
   for (const t of out) {
@@ -687,8 +677,8 @@ function buildPlanWithWeakness(opts: {
       if (i === examIdx) continue;
       if (isRestDay(days[i].dateISO, restDaysPerWeek)) continue;
       if (lastStudyIdx !== null && i === lastStudyIdx) continue;
-      pushTask(i, "Plugga 20–30 min (lägg till mål för bättre plan)");
-      pushTask(i, "Mini-quiz: 5 frågor på det du pluggade");
+      pushTask(i, "Study 20–30 minutes (add goals for a better plan)");
+      pushTask(i, "Mini-quiz: 5 questions on what you studied");
     }
     return normalizePlan({ plan: days, examISO: safeExam, restDaysPerWeek });
   }
@@ -727,14 +717,14 @@ function buildPlanWithWeakness(opts: {
     return t;
   };
 
-  // Fokus: coverage först, sen drill
+  // Focus: cover first, then drills
   for (let pos = 0; pos < workDayIndices.length; pos++) {
     const dayIndex = workDayIndices[pos];
     const focusTopic = pos < topics.length ? topics[pos] : pickDrill();
-    pushTask(dayIndex, `Plugga: ${focusTopic}`);
+    pushTask(dayIndex, `Study: ${focusTopic}`);
   }
 
-  // Rep: bara ämnen som redan pluggats tidigare (+1 och +3 workdays)
+  // Review: only topics already studied (+1 and +3 workdays)
   const insertRep = (dayIndex: number, text: string) => {
     const tasks = days[dayIndex].tasks;
     let i = 0;
@@ -743,8 +733,8 @@ function buildPlanWithWeakness(opts: {
   };
 
   const focusByWorkPos: string[] = workDayIndices.map((dayIdx) => {
-    const t = days[dayIdx].tasks.find((x) => x.text.startsWith("Plugga:"));
-    return t ? t.text.slice("Plugga:".length).trim() : "";
+    const t = days[dayIdx].tasks.find((x) => x.text.startsWith("Study:"));
+    return t ? t.text.slice("Study:".length).trim() : "";
   });
 
   for (let pos = 0; pos < workDayIndices.length; pos++) {
@@ -759,24 +749,24 @@ function buildPlanWithWeakness(opts: {
 
     for (const topic of uniq) {
       const total = dayTotalMinutes(days[dayIndex]);
-      const repMin = estimateMinutes(`Repetera: ${topic}`);
+      const repMin = estimateMinutes(`Review: ${topic}`);
       if (total + repMin <= capMinutesPerStudyDay) {
-        insertRep(dayIndex, `Repetera: ${topic}`);
+        insertRep(dayIndex, `Review: ${topic}`);
       }
     }
   }
 
-  // Extras: max 1 quiz per dag
+  // Extras: max 1 quiz/day
   for (let pos = 0; pos < workDayIndices.length; pos++) {
     const dayIndex = workDayIndices[pos];
     const total = dayTotalMinutes(days[dayIndex]);
-    const qm = estimateMinutes("Mini-quiz: 5 snabba frågor (utan fusklapp)");
+    const qm = estimateMinutes("Mini-quiz: 5 quick questions (no notes)");
     const alreadyQuiz = days[dayIndex].tasks.some((t) => t.text.trim().startsWith("Mini-quiz:"));
     if (!alreadyQuiz && pos % 2 === 1 && total + qm <= capMinutesPerStudyDay) {
       days[dayIndex].tasks.push(
         withMinutes({
           id: uid(),
-          text: "Mini-quiz: 5 snabba frågor (utan fusklapp)",
+          text: "Mini-quiz: 5 quick questions (no notes)",
           done: false,
           minutes: qm,
           lockedByUser: false,
@@ -792,13 +782,9 @@ function buildPlanWithWeakness(opts: {
 
 /* ===================== MERGE PROGRESS ===================== */
 function mergeKeepProgress(oldPlan: DayPlan[], newPlan: DayPlan[]): DayPlan[] {
-  // Map: taskId -> done
   const byId = new Map<string, boolean>();
-
   for (const d of oldPlan) {
-    for (const t of d.tasks) {
-      byId.set(t.id, !!t.done);
-    }
+    for (const t of d.tasks) byId.set(t.id, !!t.done);
   }
 
   return newPlan.map((d) => ({
@@ -841,11 +827,10 @@ function riskLabelMinutes(daysLeft: number, remainingMinutes: number) {
   const denom = Math.max(1, daysLeft);
   const workload = remainingMinutes / denom;
 
-  if (daysLeft <= 2 && remainingMinutes >= 90)
-    return { label: "Hög", tone: "text-rose-200", chip: "bg-rose-500/15 border-rose-400/20" };
-  if (workload >= 60) return { label: "Hög", tone: "text-rose-200", chip: "bg-rose-500/15 border-rose-400/20" };
+  if (daysLeft <= 2 && remainingMinutes >= 90) return { label: "High", tone: "text-rose-200", chip: "bg-rose-500/15 border-rose-400/20" };
+  if (workload >= 60) return { label: "High", tone: "text-rose-200", chip: "bg-rose-500/15 border-rose-400/20" };
   if (workload >= 35) return { label: "Medium", tone: "text-amber-200", chip: "bg-amber-500/15 border-amber-400/20" };
-  return { label: "Låg", tone: "text-emerald-200", chip: "bg-emerald-500/15 border-emerald-400/20" };
+  return { label: "Low", tone: "text-emerald-200", chip: "bg-emerald-500/15 border-emerald-400/20" };
 }
 
 /* ===================== TODAY ITEMS ===================== */
@@ -883,6 +868,49 @@ export default function Page() {
   const todayISO = useMemo(() => toISODateLocal(new Date()), []);
   const defaultExamDateISO = useMemo(() => addDaysLocal(todayISO, 14), [todayISO]);
 
+  const touchStartX = useRef<number | null>(null);
+
+  const onTouchStart = (e: React.TouchEvent) => {
+    touchStartX.current = e.touches[0].clientX;
+  };
+
+  const onTouchEnd = (e: React.TouchEvent) => {
+    if (touchStartX.current === null) return;
+
+    const deltaX = e.changedTouches[0].clientX - touchStartX.current;
+
+    if (deltaX > 60) {
+      setMobileDayIdx((i) => Math.max(0, i - 1));
+    } else if (deltaX < -60) {
+      setMobileDayIdx((i) => Math.min((activeWeekDays?.length ?? 1) - 1, i + 1));
+    }
+
+    touchStartX.current = null;
+  };
+
+  const { data: session, status } = useSession();
+  const isAuthed = status === "authenticated";
+
+  const [isMobile, setIsMobile] = useState(false);
+  const [mobileDayIdx, setMobileDayIdx] = useState(0);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+
+    const mq = window.matchMedia("(max-width: 768px)");
+
+    const apply = () => {
+      const m = mq.matches;
+      setIsMobile(m);
+      if (m) setSidebarOpen(false);
+    };
+
+    apply();
+    mq.addEventListener?.("change", apply);
+    return () => mq.removeEventListener?.("change", apply);
+  }, []);
+
   const [activeTab, setActiveTab] = useState<"plan" | "flashcards">("plan");
 
   const [exams, setExams] = useState<Exam[]>([]);
@@ -901,58 +929,80 @@ export default function Page() {
     toastTimer.current = window.setTimeout(() => setToast(null), 2500);
   };
 
-  /* -------- celebration + confetti -------- */
   const [celebrate, setCelebrate] = useState(false);
   const prevAllDoneRef = useRef(false);
 
- /* ===================== PREMIUM (MVP GATE) ===================== */
-const PREMIUM_KEY = "provraddaren.premium.v1";
-type UpgradeSource = "tab_flashcards" | "generate_ai" | "study_mode" | "manage_premium";
+  const PREMIUM_KEY = "provraddaren.premium.v1";
+  type UpgradeSource = "tab_flashcards" | "generate_ai" | "study_mode" | "manage_premium";
 
-const [isPremium, setIsPremium] = useState(false);
-const [showUpgrade, setShowUpgrade] = useState(false);
-const [upgradeSource, setUpgradeSource] = useState<UpgradeSource>("tab_flashcards");
+  const [isPremium, setIsPremium] = useState(false);
+  const [showUpgrade, setShowUpgrade] = useState(false);
+  const [upgradeSource, setUpgradeSource] = useState<UpgradeSource>("tab_flashcards");
 
-useEffect(() => {
-  try {
-    const raw = localStorage.getItem(PREMIUM_KEY);
-    setIsPremium(raw === "1");
-  } catch {
-    // ignore
-  }
-}, []);
+  useEffect(() => {
+    let cancelled = false;
 
-const requirePremium = (source: UpgradeSource) => {
-  if (isPremium) return true;
+    const run = async () => {
+      let localOverride = false;
+      try {
+        localOverride = localStorage.getItem(PREMIUM_KEY) === "1";
+      } catch {}
 
-  setUpgradeSource(source);
-  setShowUpgrade(true);
+      if (!isAuthed) {
+        setIsPremium(localOverride);
+        return;
+      }
 
-  // minimal intent-logg (för senare konverteringsoptimering)
-  try {
-    localStorage.setItem(
-      "provraddaren.paywall.last",
-      JSON.stringify({ ts: Date.now(), source, activeExamId })
-    );
-  } catch {}
+      try {
+        const res = await fetch("/api/me/premium", { method: "GET" });
+        const data = await res.json();
+        if (cancelled) return;
+        setIsPremium(!!data?.premium || localOverride);
+      } catch {
+        if (cancelled) return;
+        setIsPremium(localOverride);
+      }
+    };
 
-  return false;
-};
+    run();
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthed]);
 
+  const requirePremium = (source: UpgradeSource) => {
+    if (!isAuthed) {
+      showToast("Sign in to use Premium features.");
+      signIn("google");
+      return false;
+    }
 
-  // 🔧 Dev/test: kör i browser console:
-  // localStorage.setItem("provraddaren.premium.v1", "1"); location.reload();
-  // localStorage.removeItem("provraddaren.premium.v1"); location.reload();
+    if (isPremium) return true;
 
-  /* ===================== SIDEBAR (KAN FÖRSVINNA HELT) ===================== */
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+    setUpgradeSource(source);
+    setShowUpgrade(true);
 
-  /* ===================== FLASHCARDS (LIST + STUDY MODE) ===================== */
-  type Flashcard = { id: string; front: string; back: string; topic: string; difficulty: 1 | 2 | 3 };
+    try {
+      localStorage.setItem(
+        "provraddaren.paywall.last",
+        JSON.stringify({ ts: Date.now(), source, activeExamId })
+      );
+    } catch {}
+
+    return false;
+  };
+
+  type Flashcard = {
+    id: string;
+    front: string;
+    back: string;
+    topic: string;
+    difficulty: 1 | 2 | 3;
+  };
 
   const [aiCards, setAiCards] = useState<Flashcard[]>([]);
   const [aiLoading, setAiLoading] = useState(false);
-  const FLASHCARD_KEY = "provraddaren.v1.flashcards"; // separat från state v2
+  const FLASHCARD_KEY = "provraddaren.v1.flashcards";
 
   const normalizeCards = (cards: any[]): Flashcard[] =>
     (Array.isArray(cards) ? cards : []).map((c) => ({
@@ -960,11 +1010,12 @@ const requirePremium = (source: UpgradeSource) => {
       front: String(c?.front ?? ""),
       back: String(c?.back ?? ""),
       topic: String(c?.topic ?? ""),
-      difficulty: (c?.difficulty === 1 || c?.difficulty === 2 || c?.difficulty === 3 ? c.difficulty : 2) as 1 | 2 | 3,
+      difficulty:
+        c?.difficulty === 1 || c?.difficulty === 2 || c?.difficulty === 3 ? c.difficulty : 2,
     }));
 
-  // List-läge: flippa individuella kort
   const [flippedCards, setFlippedCards] = useState<Set<number>>(() => new Set());
+
   const toggleCardFlip = (index: number) => {
     setFlippedCards((prev) => {
       const next = new Set(prev);
@@ -974,7 +1025,6 @@ const requirePremium = (source: UpgradeSource) => {
     });
   };
 
-  // Study-läge: kö + spaced repetition
   const [flashView, setFlashView] = useState<"list" | "study">("list");
   const [studyQueue, setStudyQueue] = useState<string[]>([]);
   const [studyShowBack, setStudyShowBack] = useState(false);
@@ -992,11 +1042,11 @@ const requirePremium = (source: UpgradeSource) => {
   const startStudyMode = () => {
     if (!requirePremium("study_mode")) return;
 
-
     if (aiCards.length === 0) {
-      showToast("Inga flashcards att studera.");
+      showToast("No flashcards to study yet.");
       return;
     }
+
     setFlashView("study");
     setStudyQueue(shuffle(aiCards.map((c) => c.id)));
     setStudyShowBack(false);
@@ -1019,13 +1069,14 @@ const requirePremium = (source: UpgradeSource) => {
     setStudyQueue((q) => {
       if (q.length === 0) return q;
       const [current, ...rest] = q;
-
       const offset = result === "wrong" ? 3 : 12;
       return insertBackInQueue(rest, current, offset);
     });
 
     setStudyShowBack(false);
-    setStudyStats((s) => (result === "right" ? { ...s, right: s.right + 1 } : { ...s, wrong: s.wrong + 1 }));
+    setStudyStats((s) =>
+      result === "right" ? { ...s, right: s.right + 1 } : { ...s, wrong: s.wrong + 1 }
+    );
   };
 
   const currentStudyCard = useMemo(() => {
@@ -1034,33 +1085,46 @@ const requirePremium = (source: UpgradeSource) => {
     return aiCards.find((c) => c.id === id) ?? null;
   }, [aiCards, studyQueue]);
 
-  /* -------- load/save exams -------- */
   useEffect(() => {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (!raw) return;
+
       const parsed = JSON.parse(raw) as StoredStateV2;
       if (!parsed || parsed.version !== 2) return;
 
-      const normalizedExams: Exam[] = (Array.isArray(parsed.exams) ? parsed.exams : []).map((e) => ({
-        ...e,
-        minutesPerStudyDay:
-          typeof (e as any).minutesPerStudyDay === "number" ? (e as any).minutesPerStudyDay : DEFAULT_MINUTES_PER_STUDY_DAY,
-        restDaysPerWeek:
-          typeof (e as any).restDaysPerWeek === "number"
-            ? ((e as any).restDaysPerWeek as 0 | 1 | 2 | 3)
-            : DEFAULT_REST_DAYS_PER_WEEK,
-        plan: (e.plan || []).map((d) => ({
+      const normalizedExams: Exam[] = (Array.isArray(parsed.exams) ? parsed.exams : []).map((e) => {
+        const plan = (e.plan || []).map((d) => ({
           ...d,
           tasks: (d.tasks || []).map((t) => withMinutes(t)),
-        })),
-      }));
+        }));
+
+        const baseline =
+          (e.baselinePlan || []).length > 0
+            ? (e.baselinePlan || []).map((d) => ({
+                ...d,
+                tasks: (d.tasks || []).map((t) => withMinutes(t)),
+              }))
+            : plan;
+
+        return {
+          ...e,
+          minutesPerStudyDay:
+            typeof (e as any).minutesPerStudyDay === "number"
+              ? (e as any).minutesPerStudyDay
+              : DEFAULT_MINUTES_PER_STUDY_DAY,
+          restDaysPerWeek:
+            typeof (e as any).restDaysPerWeek === "number"
+              ? ((e as any).restDaysPerWeek as 0 | 1 | 2 | 3)
+              : DEFAULT_REST_DAYS_PER_WEEK,
+          plan,
+          baselinePlan: baseline,
+        };
+      });
 
       setExams(normalizedExams);
       setActiveExamId(parsed.activeExamId ?? null);
-    } catch {
-      // ignore
-    }
+    } catch {}
   }, []);
 
   useEffect(() => {
@@ -1072,12 +1136,9 @@ const requirePremium = (source: UpgradeSource) => {
         updatedAt: Date.now(),
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
-    } catch {
-      // ignore
-    }
+    } catch {}
   }, [exams, activeExamId]);
 
-  /* -------- load/save flashcards -------- */
   useEffect(() => {
     try {
       const raw = localStorage.getItem(FLASHCARD_KEY);
@@ -1087,27 +1148,24 @@ const requirePremium = (source: UpgradeSource) => {
       if (!Array.isArray(parsed)) return;
 
       setAiCards(normalizeCards(parsed));
-    } catch {
-      // ignore
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    } catch {}
   }, []);
 
   useEffect(() => {
     try {
       localStorage.setItem(FLASHCARD_KEY, JSON.stringify(aiCards));
-    } catch {
-      // ignore
-    }
+    } catch {}
   }, [aiCards]);
 
-  /* -------- derived: Active exam -------- */
   const activeExam = useMemo(
     () => (activeExamId ? exams.find((e) => e.id === activeExamId) ?? null : null),
     [exams, activeExamId]
   );
 
-  const safeExamISO = useMemo(() => (activeExam ? clampExamDate(todayISO, activeExam.examDateISO) : null), [activeExam, todayISO]);
+  const safeExamISO = useMemo(
+    () => (activeExam ? clampExamDate(todayISO, activeExam.examDateISO) : null),
+    [activeExam, todayISO]
+  );
 
   const weakTopics = useMemo(() => (activeExam ? collectWeakTopics(activeExam.plan) : []), [activeExam]);
 
@@ -1122,9 +1180,15 @@ const requirePremium = (source: UpgradeSource) => {
     return daysLeftFrom(todayISO, activeExam.examDateISO);
   }, [activeExam, todayISO]);
 
-  const activePlanMinutes = useMemo(() => (activeExam ? computeMinutesForPlan(activeExam.plan) : null), [activeExam]);
+  const activePlanMinutes = useMemo(
+    () => (activeExam ? computeMinutesForPlan(activeExam.plan) : null),
+    [activeExam]
+  );
 
-  const activeRange = useMemo(() => (activeExam ? getPlanRange(activeExam.plan) : null), [activeExam]);
+  const activeRange = useMemo(
+    () => (activeExam ? getPlanRange(activeExam.plan) : null),
+    [activeExam]
+  );
 
   const activeWeekDays = useMemo(() => {
     if (!activeExam) return [];
@@ -1136,13 +1200,36 @@ const requirePremium = (source: UpgradeSource) => {
     });
   }, [activeExam, todayISO]);
 
+  useEffect(() => {
+    if (!isMobile) return;
+    if (!activeWeekDays || activeWeekDays.length === 0) return;
+
+    const idxToday = activeWeekDays.findIndex((d) => d.dateISO === todayISO);
+    setMobileDayIdx(idxToday >= 0 ? idxToday : 0);
+  }, [isMobile, activeWeekDays, todayISO]);
+
+  const daysToRender = useMemo(() => {
+    if (!activeWeekDays || activeWeekDays.length === 0) return [];
+    if (!isMobile) return activeWeekDays;
+
+    const safeIdx = Math.max(0, Math.min(activeWeekDays.length - 1, mobileDayIdx));
+    return [activeWeekDays[safeIdx]];
+  }, [activeWeekDays, isMobile, mobileDayIdx]);
+
+  const mobileSafeIdx = useMemo(() => {
+    if (!activeWeekDays || activeWeekDays.length === 0) return 0;
+    return Math.max(0, Math.min(activeWeekDays.length - 1, mobileDayIdx));
+  }, [activeWeekDays, mobileDayIdx]);
+
   const activeWeekMinutes = useMemo(() => {
     if (!activeExam) return { total: 0, done: 0, remaining: 0 };
+
     const weekStart = activeExam.currentWeekStartISO;
     const weekEnd = addDaysLocal(weekStart, 6);
 
     let total = 0;
     let done = 0;
+
     for (const d of activeExam.plan) {
       if (!isISOInRange(d.dateISO, weekStart, weekEnd)) continue;
       for (const t of d.tasks) {
@@ -1151,6 +1238,7 @@ const requirePremium = (source: UpgradeSource) => {
         if (t.done) done += m;
       }
     }
+
     return { total, done, remaining: total - done };
   }, [activeExam]);
 
@@ -1174,17 +1262,18 @@ const requirePremium = (source: UpgradeSource) => {
     return isISOInRange(ex, weekStart, weekEnd);
   }, [activeExam, todayISO]);
 
-  /* -------- derived: Today -------- */
   const todayItems: TodayItem[] = useMemo(() => {
     const items: TodayItem[] = [];
+
     for (const e of exams) {
       const day = e.plan.find((d) => d.dateISO === todayISO);
       if (!day) continue;
+
       for (const t0 of day.tasks) {
         const t = withMinutes(t0);
         items.push({
           examId: e.id,
-          examSubject: e.subject || "Prov",
+          examSubject: e.subject || "Exam",
           examDateISO: clampExamDate(todayISO, e.examDateISO),
           dateISO: day.dateISO,
           taskId: t.id,
@@ -1194,14 +1283,19 @@ const requirePremium = (source: UpgradeSource) => {
         });
       }
     }
+
     items.sort((a, b) => {
       if (a.done !== b.done) return a.done ? 1 : -1;
       return fromISODateLocal(a.examDateISO).getTime() - fromISODateLocal(b.examDateISO).getTime();
     });
+
     return items;
   }, [exams, todayISO]);
 
-  const todayAllDone = useMemo(() => todayItems.length > 0 && todayItems.every((t) => t.done), [todayItems]);
+  const todayAllDone = useMemo(
+    () => todayItems.length > 0 && todayItems.every((t) => t.done),
+    [todayItems]
+  );
 
   useEffect(() => {
     if (!todayAllDone) {
@@ -1209,6 +1303,7 @@ const requirePremium = (source: UpgradeSource) => {
       prevAllDoneRef.current = false;
       return;
     }
+
     if (!prevAllDoneRef.current && todayAllDone) {
       setCelebrate(true);
       const t = window.setTimeout(() => setCelebrate(false), 2200);
@@ -1230,7 +1325,6 @@ const requirePremium = (source: UpgradeSource) => {
     return { total, done, pct };
   }, [todayItems]);
 
-  /* -------- mutations -------- */
   const updateExamById = (examId: string, patch: Partial<Exam>) => {
     setExams((prev) =>
       prev.map((e) => {
@@ -1239,7 +1333,19 @@ const requirePremium = (source: UpgradeSource) => {
 
         const safeEx = clampExamDate(todayISO, next.examDateISO);
         next.examDateISO = safeEx;
-        next.plan = normalizePlan({ plan: next.plan, examISO: safeEx, restDaysPerWeek: next.restDaysPerWeek });
+        next.plan = normalizePlan({
+          plan: next.plan,
+          examISO: safeEx,
+          restDaysPerWeek: next.restDaysPerWeek,
+        });
+
+        if (next.baselinePlan && next.baselinePlan.length > 0) {
+          next.baselinePlan = normalizePlan({
+            plan: next.baselinePlan,
+            examISO: safeEx,
+            restDaysPerWeek: next.restDaysPerWeek,
+          });
+        }
 
         return next;
       })
@@ -1256,11 +1362,18 @@ const requirePremium = (source: UpgradeSource) => {
           if (d.dateISO !== dateISO) return d;
           return {
             ...d,
-            tasks: d.tasks.map((t) => (t.id === taskId ? withMinutes({ ...t, done: !t.done }) : withMinutes(t))),
+            tasks: d.tasks.map((t) =>
+              t.id === taskId ? withMinutes({ ...t, done: !t.done }) : withMinutes(t)
+            ),
           };
         });
 
-        const normalized = normalizePlan({ plan: nextPlan, examISO: safeEx, restDaysPerWeek: e.restDaysPerWeek });
+        const normalized = normalizePlan({
+          plan: nextPlan,
+          examISO: safeEx,
+          restDaysPerWeek: e.restDaysPerWeek,
+        });
+
         return { ...e, updatedAt: Date.now(), examDateISO: safeEx, plan: normalized };
       })
     );
@@ -1270,7 +1383,6 @@ const requirePremium = (source: UpgradeSource) => {
     setExams((prev) =>
       prev.map((e) => {
         if (e.id !== examId) return e;
-
         const safeEx = clampExamDate(todayISO, e.examDateISO);
 
         const nextPlan = e.plan.map((d) => {
@@ -1278,17 +1390,24 @@ const requirePremium = (source: UpgradeSource) => {
           return {
             ...d,
             tasks: d.tasks.map((t) =>
-              t.id === taskId ? withMinutes({ ...t, lockedByUser: !t.lockedByUser }) : withMinutes(t)
+              t.id === taskId
+                ? withMinutes({ ...t, lockedByUser: !t.lockedByUser })
+                : withMinutes(t)
             ),
           };
         });
 
-        const normalized = normalizePlan({ plan: nextPlan, examISO: safeEx, restDaysPerWeek: e.restDaysPerWeek });
+        const normalized = normalizePlan({
+          plan: nextPlan,
+          examISO: safeEx,
+          restDaysPerWeek: e.restDaysPerWeek,
+        });
+
         return { ...e, updatedAt: Date.now(), examDateISO: safeEx, plan: normalized };
       })
     );
 
-    showToast("Uppgift uppdaterad.");
+    showToast("Task updated.");
   };
 
   const createExam = () => {
@@ -1313,14 +1432,19 @@ const requirePremium = (source: UpgradeSource) => {
       examISO: examDateISO,
     });
 
-    rawPlan = normalizePlan({ plan: capped.plan, examISO: examDateISO, restDaysPerWeek: DEFAULT_REST_DAYS_PER_WEEK });
+    rawPlan = normalizePlan({
+      plan: capped.plan,
+      examISO: examDateISO,
+      restDaysPerWeek: DEFAULT_REST_DAYS_PER_WEEK,
+    });
 
     const exam: Exam = {
       id: uid(),
-      subject: subject.length ? subject : "Nytt prov",
+      subject: subject.length ? subject : "New exam",
       examDateISO,
       goalsText,
       plan: rawPlan,
+      baselinePlan: rawPlan,
       currentWeekStartISO: startOfWeekMonday(todayISO),
       minutesPerStudyDay: DEFAULT_MINUTES_PER_STUDY_DAY,
       restDaysPerWeek: DEFAULT_REST_DAYS_PER_WEEK,
@@ -1345,9 +1469,41 @@ const requirePremium = (source: UpgradeSource) => {
     setActiveExamId(null);
     try {
       localStorage.removeItem(STORAGE_KEY);
-    } catch {
-      // ignore
+    } catch {}
+  };
+
+  const resetActivePlan = () => {
+    if (!activeExam) return;
+
+    const baseline =
+      activeExam.baselinePlan && activeExam.baselinePlan.length > 0 ? activeExam.baselinePlan : null;
+
+    if (!baseline) {
+      showToast("No baseline plan to reset to.");
+      return;
     }
+
+    const safeEx = clampExamDate(todayISO, activeExam.examDateISO);
+
+    let nextPlan: DayPlan[] = baseline.map((d) => ({
+      ...d,
+      tasks: (d.tasks || []).map((t) =>
+        withMinutes({
+          ...t,
+          lockedByUser: false,
+        })
+      ),
+    }));
+
+    nextPlan = normalizePlan({
+      plan: nextPlan,
+      examISO: safeEx,
+      restDaysPerWeek: activeExam.restDaysPerWeek,
+    });
+
+    const merged = mergeKeepProgress(activeExam.plan, nextPlan);
+    updateExamById(activeExam.id, { plan: merged });
+    showToast("Plan reset.");
   };
 
   const regenerateActivePlanSmart = () => {
@@ -1398,12 +1554,22 @@ const requirePremium = (source: UpgradeSource) => {
     });
     fresh = capped.plan;
 
-    fresh = normalizePlan({ plan: fresh, examISO: safeExam, restDaysPerWeek: activeExam.restDaysPerWeek });
+    fresh = normalizePlan({
+      plan: fresh,
+      examISO: safeExam,
+      restDaysPerWeek: activeExam.restDaysPerWeek,
+    });
 
     const notScheduledCount = injected.notScheduled.length;
     const droppedCount = capped.droppedCount;
 
-    const overloadLocked: Array<{ dateISO: string; over: number; lockedMin: number; total: number }> = [];
+    const overloadLocked: Array<{
+      dateISO: string;
+      over: number;
+      lockedMin: number;
+      total: number;
+    }> = [];
+
     for (const d of fresh) {
       if (d.dateISO === safeExam) continue;
       if (freshLastStudyISO && d.dateISO === freshLastStudyISO) continue;
@@ -1411,6 +1577,7 @@ const requirePremium = (source: UpgradeSource) => {
 
       const total = dayTotalMinutes(d);
       const lockedMin = dayLockedMinutes(d);
+
       if (lockedMin > 0 && total > activeExam.minutesPerStudyDay) {
         overloadLocked.push({
           dateISO: d.dateISO,
@@ -1424,20 +1591,25 @@ const requirePremium = (source: UpgradeSource) => {
     const msgParts: string[] = [];
     if (placedLocked.movedLocked.length > 0) {
       const first = placedLocked.movedLocked[0];
-      msgParts.push(`Vissa låsta uppgifter flyttades (t.ex. ${first.fromISO} → ${first.toISO})`);
+      msgParts.push(`Some locked tasks were moved (e.g. ${first.fromISO} → ${first.toISO})`);
     }
-    if (droppedCount > 0) msgParts.push(`${droppedCount} uppgift(er) förenklades bort (repetition/extra) för att hålla cap`);
-    if (notScheduledCount > 0) msgParts.push(`${notScheduledCount} missade uppgift(er) fick inte plats före provet`);
+    if (droppedCount > 0) msgParts.push(`${droppedCount} task(s) were dropped to fit the daily cap`);
+    if (notScheduledCount > 0) msgParts.push(`${notScheduledCount} missed task(s) could not fit before the exam`);
     if (overloadLocked.length > 0) {
       const first = overloadLocked[0];
       msgParts.push(
-        `Du har låst för mycket på minst en dag (t.ex. ${first.dateISO}: ${first.total} min, cap ${activeExam.minutesPerStudyDay})`
+        `You locked too much on at least one day (e.g. ${first.dateISO}: ${first.total} min, cap ${activeExam.minutesPerStudyDay})`
       );
     }
 
     if (msgParts.length > 0) {
       const msg = msgParts.join(". ") + ".";
-      const addObsOnLastStudyDay = (plan: DayPlan[], restDays: 0 | 1 | 2 | 3, examISO: string, message: string) => {
+      const addNoteOnLastStudyDay = (
+        plan: DayPlan[],
+        restDays: 0 | 1 | 2 | 3,
+        examISO: string,
+        message: string
+      ) => {
         const cleaned = removeObsNotes(plan);
         const lastISO = getLastStudyISO(cleaned, restDays, examISO);
         if (!lastISO) return cleaned;
@@ -1446,23 +1618,33 @@ const requirePremium = (source: UpgradeSource) => {
         const day = next.find((d) => d.dateISO === lastISO);
         if (!day) return next;
 
-        day.tasks = [...day.tasks, withMinutes({ id: uid(), text: `OBS: ${message}`, done: false, minutes: 0, lockedByUser: false })];
+        day.tasks = [
+          ...day.tasks,
+          withMinutes({
+            id: uid(),
+            text: `NOTE: ${message}`,
+            done: false,
+            minutes: 0,
+            lockedByUser: false,
+          }),
+        ];
         return next;
       };
 
-      fresh = addObsOnLastStudyDay(
+      fresh = addNoteOnLastStudyDay(
         fresh,
         activeExam.restDaysPerWeek,
         safeExam,
-        msg + " Justera minuter per studiedag eller flytta låsta uppgifter om du vill få en jämn plan."
+        msg + " Adjust minutes/day or move locked tasks if you want a smoother plan."
       );
-      showToast("OBS: se sista studiedagen för detaljer.");
+      showToast("Note added to the last study day.");
     }
 
     const merged = mergeKeepProgress(activeExam.plan, fresh);
 
     const range = getPlanRange(merged);
     let nextWeek = activeExam.currentWeekStartISO || startOfWeekMonday(todayISO);
+
     if (range) {
       const inRange =
         isISOInRange(nextWeek, range.startISO, range.endISO) ||
@@ -1473,33 +1655,42 @@ const requirePremium = (source: UpgradeSource) => {
     updateExamById(activeExam.id, {
       examDateISO: safeExam,
       plan: merged,
+      baselinePlan: merged,
       currentWeekStartISO: nextWeek,
     });
   };
 
   const goPrevWeek = () => {
     if (!activeExam) return;
-    updateExamById(activeExam.id, { currentWeekStartISO: addDaysLocal(activeExam.currentWeekStartISO, -7) });
+    updateExamById(activeExam.id, {
+      currentWeekStartISO: addDaysLocal(activeExam.currentWeekStartISO, -7),
+    });
   };
+
   const goNextWeek = () => {
     if (!activeExam) return;
-    updateExamById(activeExam.id, { currentWeekStartISO: addDaysLocal(activeExam.currentWeekStartISO, 7) });
+    updateExamById(activeExam.id, {
+      currentWeekStartISO: addDaysLocal(activeExam.currentWeekStartISO, 7),
+    });
   };
+
   const jumpToThisWeek = () => {
     if (!activeExam) return;
-    updateExamById(activeExam.id, { currentWeekStartISO: startOfWeekMonday(todayISO) });
+    updateExamById(activeExam.id, {
+      currentWeekStartISO: startOfWeekMonday(todayISO),
+    });
   };
 
   const generateFlashcards = async () => {
     if (!requirePremium("generate_ai")) return;
 
-
     if (!activeExam) {
-      showToast("Välj ett prov först.");
+      showToast("Choose an exam first.");
       return;
     }
 
     setAiLoading(true);
+
     try {
       const res = await fetch("/api/ai/flashcards", {
         method: "POST",
@@ -1512,8 +1703,9 @@ const requirePremium = (source: UpgradeSource) => {
       });
 
       const data = await res.json();
+
       if (!res.ok) {
-        showToast(data?.error || "AI-fel");
+        showToast(data?.error || "AI error");
         return;
       }
 
@@ -1524,31 +1716,35 @@ const requirePremium = (source: UpgradeSource) => {
       setStudyShowBack(false);
       setStudyStats({ right: 0, wrong: 0 });
 
-      showToast("Flashcards skapade!");
+      showToast("Flashcards created!");
     } catch (e: any) {
-      showToast("AI-fel: " + (e?.message || "okänt fel"));
+      showToast("AI error: " + (e?.message || "unknown error"));
     } finally {
       setAiLoading(false);
     }
   };
 
-  /* ===================== DRAG & DROP (använder globala typer + safeParseDragPayload) ===================== */
-  const moveTaskInActiveExam = (fromDateISO: string, taskId: string, toDateISO: string, beforeTaskId?: string) => {
+  const moveTaskInActiveExam = (
+    fromDateISO: string,
+    taskId: string,
+    toDateISO: string,
+    beforeTaskId?: string
+  ) => {
     if (!activeExam) return;
 
     const examISO = clampExamDate(todayISO, activeExam.examDateISO);
     const lastISO = getLastStudyISO(activeExam.plan, activeExam.restDaysPerWeek, examISO);
 
     if (isRestDay(toDateISO, activeExam.restDaysPerWeek)) {
-      showToast("Du kan inte lägga uppgifter på en vilodag.");
+      showToast("You can't place tasks on a rest day.");
       return;
     }
     if (toDateISO === examISO) {
-      showToast("Du kan inte lägga uppgifter på provdagen.");
+      showToast("You can't place tasks on the exam day.");
       return;
     }
     if (lastISO && toDateISO === lastISO) {
-      showToast("Du kan inte lägga uppgifter på sista studiedagen.");
+      showToast("You can't place tasks on the last study day.");
       return;
     }
 
@@ -1568,11 +1764,19 @@ const requirePremium = (source: UpgradeSource) => {
         const task: Task = withMinutes({ ...rawTask, lockedByUser: true });
 
         if (toDateISO === fromDateISO) {
-          const insertIdx = beforeTaskId ? fromDay.tasks.findIndex((t) => t.id === beforeTaskId) : fromDay.tasks.length;
+          const insertIdx = beforeTaskId
+            ? fromDay.tasks.findIndex((t) => t.id === beforeTaskId)
+            : fromDay.tasks.length;
+
           fromDay.tasks.splice(insertIdx === -1 ? fromDay.tasks.length : insertIdx, 0, task);
 
           const safeEx = clampExamDate(todayISO, e.examDateISO);
-          const normalized = normalizePlan({ plan, examISO: safeEx, restDaysPerWeek: e.restDaysPerWeek });
+          const normalized = normalizePlan({
+            plan,
+            examISO: safeEx,
+            restDaysPerWeek: e.restDaysPerWeek,
+          });
+
           return { ...e, plan: normalized, updatedAt: Date.now() };
         }
 
@@ -1581,15 +1785,21 @@ const requirePremium = (source: UpgradeSource) => {
           const b = toDay.tasks.findIndex((t) => t.id === beforeTaskId);
           if (b !== -1) insertAt = b;
         }
+
         toDay.tasks.splice(insertAt, 0, task);
 
         const safeEx = clampExamDate(todayISO, e.examDateISO);
-        const normalized = normalizePlan({ plan, examISO: safeEx, restDaysPerWeek: e.restDaysPerWeek });
+        const normalized = normalizePlan({
+          plan,
+          examISO: safeEx,
+          restDaysPerWeek: e.restDaysPerWeek,
+        });
+
         return { ...e, plan: normalized, updatedAt: Date.now() };
       })
     );
 
-    showToast("Flyttad.");
+    showToast("Moved.");
   };
 
   const onDragStartTask = (ev: React.DragEvent, payload: DragPayload) => {
@@ -1605,7 +1815,11 @@ const requirePremium = (source: UpgradeSource) => {
     moveTaskInActiveExam(payload.fromDateISO, payload.taskId, toDateISO);
   };
 
-  const onDropBeforeTask = (ev: React.DragEvent, toDateISO: string, beforeTaskId: string) => {
+  const onDropBeforeTask = (
+    ev: React.DragEvent,
+    toDateISO: string,
+    beforeTaskId: string
+  ) => {
     ev.preventDefault();
     const payload = safeParseDragPayload(ev.dataTransfer.getData("application/json"));
     if (!payload) return;
@@ -1627,51 +1841,50 @@ const requirePremium = (source: UpgradeSource) => {
   };
 
   const onClickTabFlashcards = () => {
-  setActiveTab("flashcards");
-};
+    setActiveTab("flashcards");
+    if (!isPremium) {
+      setUpgradeSource("tab_flashcards");
+      setShowUpgrade(true);
+    }
+  };
 
-
-  /* ===================== RENDER ===================== */
   const upgradeCopy = (() => {
-  switch (upgradeSource) {
-    case "study_mode":
-      return {
-        kicker: "PREMIUM • STUDY MODE",
-        title: "Plugga som faktiskt fastnar",
-        body:
-          "Study Mode ger aktiv återkallelse. Det är det snabbaste sättet att höja resultat – särskilt när tiden är knapp.",
-        bullets: ["Ett kort i taget (fokus)", "Spaced repetition (minns längre)", "Mindre stress, mer momentum"],
-        cta: "Lås upp Study Mode →",
-      };
-    case "generate_ai":
-      return {
-        kicker: "PREMIUM • AI-FLASHCARDS",
-        title: "Få flashcards på 30 sekunder",
-        body:
-          "Du har redan målen. Premium gör jobbet att omvandla dem till frågor + svar så du kan repetera direkt.",
-        bullets: ["AI skapar första utkastet", "Svagheter prioriteras", "Sparar tid varje dag"],
-        cta: "Lås upp AI →",
-      };
-    case "manage_premium":
-      return {
-        kicker: "PREMIUM",
-        title: "Hantera Premium",
-        body: "Uppgradera för att låsa upp Flashcards + Study Mode.",
-        bullets: ["Flashcards", "Study Mode", "AI-generering"],
-        cta: "Se priser →",
-      };
-    case "tab_flashcards":
-    default:
-      return {
-        kicker: "PREMIUM",
-        title: "Flashcards är låst",
-        body:
-          "Planering hjälper – men poäng kommer från återkallelse. Flashcards gör att du minns på provdagen.",
-        bullets: ["Plugga smartare (inte längre)", "Repetera svagheter oftare", "Bättre minne på provdagen"],
-        cta: "Se Premium →",
-      };
-  }
-})();
+    switch (upgradeSource) {
+      case "study_mode":
+        return {
+          kicker: "PREMIUM • STUDY MODE",
+          title: "Learn what actually sticks",
+          body: "Study Mode uses active recall + spaced repetition. It's the fastest way to improve—especially when time is tight.",
+          bullets: ["One card at a time (focus)", "Spaced repetition (remember longer)", "Less stress, more momentum"],
+          cta: "Unlock Study Mode →",
+        };
+      case "generate_ai":
+        return {
+          kicker: "PREMIUM • AI FLASHCARDS",
+          title: "Get flashcards in 30 seconds",
+          body: "You already have the goals. Premium converts them into questions + answers so you can start reviewing immediately.",
+          bullets: ["AI generates the first draft", "Weak spots prioritized", "Saves time every day"],
+          cta: "Unlock AI →",
+        };
+      case "manage_premium":
+        return {
+          kicker: "PREMIUM",
+          title: "Manage Premium",
+          body: "Upgrade to unlock Flashcards + Study Mode.",
+          bullets: ["Flashcards", "Study Mode", "AI generation"],
+          cta: "See pricing →",
+        };
+      case "tab_flashcards":
+      default:
+        return {
+          kicker: "PREMIUM",
+          title: "Flashcards are locked",
+          body: "Planning helps—but scores come from recall. Flashcards make you remember on exam day.",
+          bullets: ["Study smarter (not longer)", "Review weak spots more often", "Better memory under pressure"],
+          cta: "See Premium →",
+        };
+    }
+  })();
 
   return (
     <main className="min-h-screen w-screen bg-[#061427] text-white">
@@ -1683,17 +1896,14 @@ const requirePremium = (source: UpgradeSource) => {
         .pr_confetti { animation: pr_confetti_fall 1.2s linear forwards; }
       `}</style>
 
-      {/* Upgrade modal */}
       {showUpgrade ? (
         <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/60 p-4">
           <div className="w-full max-w-lg rounded-3xl border border-white/10 bg-[#071a33] p-5 shadow-2xl">
             <div className="flex items-start justify-between gap-3">
               <div>
-<p className="text-xs tracking-wider text-white/60">{upgradeCopy.kicker}</p>
+                <p className="text-xs tracking-wider text-white/60">{upgradeCopy.kicker}</p>
                 <h3 className="mt-1 text-lg font-semibold text-white/90">{upgradeCopy.title}</h3>
-
-               <p className="mt-2 text-sm text-white/70">{upgradeCopy.body}</p>
-
+                <p className="mt-2 text-sm text-white/70">{upgradeCopy.body}</p>
               </div>
 
               <button
@@ -1701,40 +1911,38 @@ const requirePremium = (source: UpgradeSource) => {
                 onClick={() => setShowUpgrade(false)}
                 className="rounded-2xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-white/80 hover:bg-white/10"
               >
-                Stäng
+                Close
               </button>
             </div>
 
             <div className="mt-4 rounded-2xl border border-white/10 bg-white/5 p-4">
-              <p className="text-xs text-white/60">Nästa steg</p>
+              <p className="text-xs text-white/60">Next steps</p>
               <ul className="mt-2 list-disc space-y-1 pl-5 text-sm text-white/75">
-  {upgradeCopy.bullets.map((b) => (
-    <li key={b}>{b}</li>
-  ))}
-</ul>
-
+                {upgradeCopy.bullets.map((b) => (
+                  <li key={b}>{b}</li>
+                ))}
+              </ul>
             </div>
 
             <div className="mt-4 flex flex-wrap gap-2">
-             <a
-  href={`/pricing?from=${upgradeSource}`}
-  className="flex-1 rounded-2xl bg-white px-4 py-3 text-center text-sm font-medium text-[#061427] shadow-lg hover:opacity-90"
->
-  {upgradeCopy.cta}
-</a>
-
+              <a
+                href={`/pricing?from=${upgradeSource}`}
+                className="flex-1 rounded-2xl bg-white px-4 py-3 text-center text-sm font-medium text-[#061427] shadow-lg hover:opacity-90"
+              >
+                {upgradeCopy.cta}
+              </a>
 
               <button
                 type="button"
                 onClick={() => setShowUpgrade(false)}
                 className="flex-1 rounded-2xl border border-white/10 bg-white/5 px-4 py-3 text-sm text-white/80 hover:bg-white/10"
               >
-                Inte nu
+                Not now
               </button>
             </div>
 
             <p className="mt-3 text-[11px] text-white/50">
-              Testläge: <span className="text-white/70">localStorage</span>. När Stripe är inkopplat ska detta ersättas.
+              Test mode: <span className="text-white/70">localStorage</span>. Replace with Stripe later.
             </p>
           </div>
         </div>
@@ -1746,15 +1954,14 @@ const requirePremium = (source: UpgradeSource) => {
       </div>
 
       <div className="relative flex min-h-screen w-full">
-        {/* Sidebar (renderas bara om open => annars försvinner helt) */}
         {sidebarOpen ? (
           <aside className="flex min-h-screen w-[390px] flex-col border-r border-white/10 bg-white/5 backdrop-blur">
             <div className="p-5">
               <div className="flex items-start justify-between gap-3">
                 <div>
                   <p className="text-xs tracking-wider text-white/60">PROVRÄDDAREN</p>
-                  <h1 className="mt-1 text-xl font-semibold tracking-tight">Översikt</h1>
-                  <p className="mt-1 text-sm text-white/60">Fas 2 • flashcards + studymode</p>
+                  <h1 className="mt-1 text-xl font-semibold tracking-tight">Overview</h1>
+                  <p className="mt-1 text-sm text-white/60">Phase 2 • flashcards + study mode</p>
                 </div>
 
                 <div className="flex items-center gap-2">
@@ -1762,8 +1969,8 @@ const requirePremium = (source: UpgradeSource) => {
                     type="button"
                     onClick={() => setSidebarOpen(false)}
                     className="rounded-2xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-white/80 shadow-lg hover:bg-white/10"
-                    title="Dölj sidebar"
-                    aria-label="Dölj sidebar"
+                    title="Hide sidebar"
+                    aria-label="Hide sidebar"
                   >
                     ✕
                   </button>
@@ -1772,43 +1979,42 @@ const requirePremium = (source: UpgradeSource) => {
                     type="button"
                     onClick={hardResetAll}
                     className="rounded-2xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-white/80 shadow-lg hover:bg-white/10"
-                    title="Nollställ allt"
+                    title="Reset everything"
                   >
-                    Nollställ
+                    Reset
                   </button>
                 </div>
               </div>
             </div>
 
-            {/* Create exam */}
             <div className="px-5 pb-5">
               <div className="rounded-3xl border border-white/10 bg-gradient-to-br from-blue-500/10 via-fuchsia-500/5 to-white/5 p-4 shadow-2xl">
-                <p className="text-xs font-medium text-white/70">Lägg till prov</p>
+                <p className="text-xs font-medium text-white/70">Add an exam</p>
 
                 <div className="mt-3 space-y-3">
                   <div>
-                    <label className="text-xs text-white/70">Ämne</label>
+                    <label className="text-xs text-white/70">Subject</label>
                     <input
                       value={newSubject}
                       onChange={(e) => setNewSubject(e.target.value)}
-                      placeholder="t.ex. Matte"
+                      placeholder="e.g. Math"
                       className="mt-2 w-full rounded-2xl border border-white/10 bg-white/5 px-3 py-2.5 text-sm text-white placeholder:text-white/40 outline-none focus:border-white/20 focus:bg-white/10"
                       type="text"
                     />
                   </div>
 
                   <div>
-                    <label className="text-xs text-white/70">Provdatum</label>
+                    <label className="text-xs text-white/70">Exam date</label>
                     <input
                       value={newExamDateISO}
                       onChange={(e) => setNewExamDateISO(e.target.value)}
-                      className="mt-2 w-full rounded-2xl border border-white/10 bg-white/5 px-3 py-2.5 text-sm text-white outline-none focus:border-white/20 focus:bg-white/10"
+                      className="mt-2 w-full rounded-xl border border-white/10 bg-white/5 px-2 py-2 text-xs text-white outline-none focus:border-white/20 focus:bg-white/10"
                       type="date"
                     />
                   </div>
 
                   <div>
-                    <label className="text-xs text-white/70">Vad ska du kunna? (en rad per punkt)</label>
+                    <label className="text-xs text-white/70">What do you need to know? (one line per goal)</label>
                     <textarea
                       value={newGoalsText}
                       onChange={(e) => setNewGoalsText(e.target.value)}
@@ -1822,18 +2028,19 @@ const requirePremium = (source: UpgradeSource) => {
                     onClick={createExam}
                     className="w-full rounded-2xl bg-white px-4 py-3 text-sm font-medium text-[#061427] shadow-lg hover:opacity-90"
                   >
-                    Skapa prov
+                    Create exam
                   </button>
                 </div>
               </div>
             </div>
 
-            {/* Exams list */}
             <div className="flex-1 overflow-auto px-5 pb-5">
-              <p className="mb-3 text-xs font-medium text-white/60">Dina prov</p>
+              <p className="mb-3 text-xs font-medium text-white/60">Your exams</p>
 
               {exams.length === 0 ? (
-                <div className="rounded-2xl border border-white/10 bg-white/5 p-4 text-sm text-white/60">Inga prov än. Skapa ett ovan.</div>
+                <div className="rounded-2xl border border-white/10 bg-white/5 p-4 text-sm text-white/60">
+                  No exams yet. Create one above.
+                </div>
               ) : (
                 <div className="space-y-3">
                   {exams.map((e) => {
@@ -1854,26 +2061,30 @@ const requirePremium = (source: UpgradeSource) => {
                         <button type="button" onClick={() => setActiveExamId(e.id)} className="w-full text-left">
                           <div className="flex items-start justify-between gap-3">
                             <div className="min-w-0">
-                              <p className="truncate text-sm font-semibold text-white/90">{e.subject || "Prov"}</p>
+                              <p className="truncate text-sm font-semibold text-white/90">
+                                {e.subject || "Exam"}
+                              </p>
                               <p className="mt-1 text-xs text-white/60">
-                                Prov: <span className="text-white/75">{clampExamDate(todayISO, e.examDateISO)}</span> •{" "}
-                                <span className="text-white/75">{left}</span> dagar kvar
+                                Exam: <span className="text-white/75">{clampExamDate(todayISO, e.examDateISO)}</span> •{" "}
+                                <span className="text-white/75">{left}</span> day(s) left
                               </p>
 
                               <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px]">
-                                <span className={["rounded-full border px-2 py-0.5", risk.chip, risk.tone].join(" ")}>Risk: {risk.label}</span>
+                                <span className={["rounded-full border px-2 py-0.5", risk.chip, risk.tone].join(" ")}>
+                                  Risk: {risk.label}
+                                </span>
                                 <span className="rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-white/70">
-                                  Belastning: {Math.round(workloadMinPerDay)} min/dag
+                                  Load: {Math.round(workloadMinPerDay)} min/day
                                 </span>
                               </div>
 
                               <p className="mt-2 text-[11px] text-white/50">
-                                Inställning: {e.minutesPerStudyDay} min/studiedag • {e.restDaysPerWeek} vilodag(ar)/vecka
+                                Settings: {e.minutesPerStudyDay} min/study day • {e.restDaysPerWeek} rest day(s)/week
                               </p>
                             </div>
 
                             <div className="text-right">
-                              <p className="text-xs text-white/60">Tid kvar</p>
+                              <p className="text-xs text-white/60">Remaining</p>
                               <p className="text-sm font-semibold text-white/90">{minutes.remaining} min</p>
                             </div>
                           </div>
@@ -1882,7 +2093,10 @@ const requirePremium = (source: UpgradeSource) => {
                             <div
                               className="h-full rounded-full bg-white"
                               style={{
-                                width: minutes.total === 0 ? "0%" : `${Math.round(((minutes.total - minutes.remaining) / minutes.total) * 100)}%`,
+                                width:
+                                  minutes.total === 0
+                                    ? "0%"
+                                    : `${Math.round(((minutes.total - minutes.remaining) / minutes.total) * 100)}%`,
                               }}
                             />
                           </div>
@@ -1893,9 +2107,9 @@ const requirePremium = (source: UpgradeSource) => {
                             type="button"
                             onClick={() => deleteExam(e.id)}
                             className="flex-1 rounded-2xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-white/80 hover:bg-white/10"
-                            title="Ta bort prov"
+                            title="Delete exam"
                           >
-                            Ta bort
+                            Delete
                           </button>
                         </div>
                       </div>
@@ -1906,34 +2120,67 @@ const requirePremium = (source: UpgradeSource) => {
             </div>
           </aside>
         ) : (
-          // Sidebar helt borta => visa en flytande knapp att öppna
           <button
             type="button"
             onClick={() => setSidebarOpen(true)}
-            className="fixed left-4 top-4 z-50 rounded-2xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-white/85 shadow-lg hover:bg-white/10"
-            aria-label="Öppna sidebar"
-            title="Öppna sidebar"
+            className="fixed left-4 top-4 z-50 flex items-center gap-2 rounded-2xl border border-white/20 bg-white/15 px-4 py-3 text-sm font-semibold text-white shadow-2xl backdrop-blur hover:bg-white/25"
+            aria-label="Open menu"
+            title="Open menu"
           >
-            ☰
+            <span className="text-lg leading-none">☰</span>
+            <span>Menu</span>
           </button>
         )}
 
-        {/* Main */}
         <section className="flex flex-1 flex-col">
-          {/* Top bar */}
           <header className="border-b border-white/10 bg-[#061427]/60 px-6 py-5 backdrop-blur">
             <div className="flex flex-wrap items-start justify-between gap-4">
               <div className="min-w-0">
-                <p className="text-xs tracking-wider text-white/60">DAGENS FOKUS</p>
-                <h2 className="mt-1 text-2xl font-semibold tracking-tight">Vad ska jag göra idag?</h2>
+                <p className="text-xs tracking-wider text-white/60">TODAY'S FOCUS</p>
+                <h2 className="mt-1 text-2xl font-semibold tracking-tight">What should I do today?</h2>
                 <p className="mt-1 text-sm text-white/60">
-                  Idag: <span className="text-white/75">{todayISO}</span>
+                  Today: <span className="text-white/75">{todayISO}</span>
                 </p>
               </div>
 
-              <div className="min-w-[320px] rounded-3xl border border-white/10 bg-white/5 p-4 shadow-2xl">
+              <div className="flex items-center gap-2">
+                <div className="rounded-2xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-white/80 shadow-lg">
+                  {status === "loading" ? (
+                    <span className="text-white/60">Checking sign-in…</span>
+                  ) : isAuthed ? (
+                    <span>
+                      Signed in as{" "}
+                      <span className="text-white/90">
+                        {session?.user?.email ?? session?.user?.name ?? "account"}
+                      </span>
+                    </span>
+                  ) : (
+                    <span className="text-white/60">Not signed in</span>
+                  )}
+                </div>
+
+                {isAuthed ? (
+                  <button
+                    type="button"
+                    onClick={() => signOut()}
+                    className="rounded-2xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-white/80 shadow-lg hover:bg-white/10"
+                  >
+                    Sign out
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => signIn("google")}
+                    className="rounded-2xl bg-white px-3 py-2 text-xs font-medium text-[#061427] shadow-lg hover:opacity-90"
+                  >
+                    Sign in
+                  </button>
+                )}
+              </div>
+
+              <div className="w-full md:min-w-[320px] rounded-3xl border border-white/10 bg-white/5 p-4 shadow-2xl">
                 <div className="flex items-end justify-between">
-                  <p className="text-xs text-white/60">Dagens tid</p>
+                  <p className="text-xs text-white/60">Today's time</p>
                   <p className="text-xs text-white/60">
                     {todayMinutes.done}/{todayMinutes.total} min
                   </p>
@@ -1942,25 +2189,30 @@ const requirePremium = (source: UpgradeSource) => {
                   <div
                     className="h-full rounded-full bg-white"
                     style={{
-                      width: todayMinutes.total === 0 ? "0%" : `${Math.round((todayMinutes.done / todayMinutes.total) * 100)}%`,
+                      width:
+                        todayMinutes.total === 0
+                          ? "0%"
+                          : `${Math.round((todayMinutes.done / todayMinutes.total) * 100)}%`,
                     }}
                   />
                 </div>
                 <div className="mt-2 flex justify-between text-xs text-white/50">
                   <span>{todayStats.pct}%</span>
-                  <span>{todayItems.length === 0 ? "Inga uppgifter idag" : `${todayMinutes.remaining} min kvar`}</span>
+                  <span>{todayItems.length === 0 ? "No tasks today" : `${todayMinutes.remaining} min left`}</span>
                 </div>
               </div>
             </div>
 
             {toast ? (
-              <div className="mt-4 rounded-2xl border border-white/10 bg-white/5 px-4 py-3 text-sm text-white/80 shadow-lg">{toast}</div>
+              <div className="mt-4 rounded-2xl border border-white/10 bg-white/5 px-4 py-3 text-sm text-white/80 shadow-lg">
+                {toast}
+              </div>
             ) : null}
 
             {todayAllDone ? (
               <div className="relative mt-4 overflow-hidden rounded-2xl border border-emerald-300/20 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-100 shadow-lg">
-                <div className="font-semibold">Bra jobbat!</div>
-                <div className="text-emerald-100/80">Du är klar med dagens uppgifter.</div>
+                <div className="font-semibold">Nice work!</div>
+                <div className="text-emerald-100/80">You're done for today.</div>
 
                 {celebrate ? (
                   <div className="pointer-events-none absolute inset-0">
@@ -1982,7 +2234,8 @@ const requirePremium = (source: UpgradeSource) => {
             <div className="mt-5 rounded-3xl border border-white/10 bg-gradient-to-br from-blue-500/10 via-fuchsia-500/5 to-white/5 p-4 shadow-2xl">
               {todayItems.length === 0 ? (
                 <p className="text-sm text-white/60">
-                  Inget planerat idag ännu. Välj ett prov och tryck <span className="text-white/75">Uppdatera plan (smart)</span>.
+                  Nothing planned for today yet. Pick an exam and press{" "}
+                  <span className="text-white/75">Reset plan</span>.
                 </p>
               ) : (
                 <div className="space-y-3">
@@ -2005,12 +2258,20 @@ const requirePremium = (source: UpgradeSource) => {
 
                       <span className="min-w-0 flex-1">
                         <span className="flex flex-wrap items-center gap-2">
-                          <span className="rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-[11px] text-white/70">{it.examSubject}</span>
-                          <span className="rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-[11px] text-white/60">{it.minutes} min</span>
-                          <span className="rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-[11px] text-white/60">Prov {it.examDateISO}</span>
+                          <span className="rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-[11px] text-white/70">
+                            {it.examSubject}
+                          </span>
+                          <span className="rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-[11px] text-white/60">
+                            {it.minutes} min
+                          </span>
+                          <span className="rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-[11px] text-white/60">
+                            Exam {it.examDateISO}
+                          </span>
                         </span>
 
-                        <span className={["mt-1 block text-sm", it.done ? "text-white/50 line-through" : "text-white/90"].join(" ")}>{it.text}</span>
+                        <span className={["mt-1 block text-sm", it.done ? "text-white/50 line-through" : "text-white/90"].join(" ")}>
+                          {it.text}
+                        </span>
                       </span>
                     </button>
                   ))}
@@ -2019,55 +2280,117 @@ const requirePremium = (source: UpgradeSource) => {
             </div>
           </header>
 
-          {/* Content */}
           <div className="p-6">
             <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
               <div className="min-w-0">
-                <p className="text-xs tracking-wider text-white/60">VECKOVY</p>
-                <h3 className="mt-1 truncate text-2xl font-semibold tracking-tight">{activeExam ? activeExam.subject : "Välj ett prov"}</h3>
+                <p className="text-xs tracking-wider text-white/60">WEEK VIEW</p>
+                <h3 className="mt-1 truncate text-2xl font-semibold tracking-tight">
+                  {activeExam ? activeExam.subject : "Choose an exam"}
+                </h3>
                 <p className="mt-1 text-sm text-white/60">
-                  {activeExam && safeExamISO ? `Prov: ${safeExamISO} • Dagar kvar: ${activeDaysLeft ?? 0}` : "Klicka ett prov i vänsterspalten."}
+                  {activeExam && safeExamISO
+                    ? `Exam: ${safeExamISO} • Days left: ${activeDaysLeft ?? 0}`
+                    : "Click an exam in the sidebar."}
                 </p>
-                {activeExam ? <p className="mt-2 text-xs text-white/50">Drag & drop låser uppgifter på datum. Smart plan flyttar inte tillbaka dem.</p> : null}
+                {activeExam ? (
+                  <p className="mt-2 text-xs text-white/50">
+                    Drag & drop locks tasks on a date. Reset plan removes locks.
+                  </p>
+                ) : null}
               </div>
 
               {activeExam && activePlanMinutes ? (
-                <div className="flex flex-wrap items-center gap-3">
-                  <div className="min-w-[320px] rounded-3xl border border-white/10 bg-white/5 p-4 shadow-2xl">
+                <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+                  <div className="w-full rounded-3xl border border-white/10 bg-white/5 p-4 shadow-2xl">
                     <div className="flex items-end justify-between">
-                      <p className="text-xs text-white/60">Veckans tid (aktiv vecka)</p>
+                      <p className="text-xs text-white/60">Week time (active week)</p>
                       <p className="text-xs text-white/60">
                         {activeWeekMinutes.done}/{activeWeekMinutes.total} min
                       </p>
                     </div>
+
                     <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-white/10">
                       <div
                         className="h-full rounded-full bg-white"
-                        style={{ width: activeWeekMinutes.total === 0 ? "0%" : `${Math.round((activeWeekMinutes.done / activeWeekMinutes.total) * 100)}%` }}
+                        style={{
+                          width:
+                            activeWeekMinutes.total === 0
+                              ? "0%"
+                              : `${Math.round((activeWeekMinutes.done / activeWeekMinutes.total) * 100)}%`,
+                        }}
                       />
                     </div>
+
                     <div className="mt-2 flex justify-between text-xs text-white/50">
-                      <span>{activeWeekMinutes.remaining} min kvar</span>
-                      <span>{activePlanMinutes.remaining} min totalt kvar</span>
+                      <span>{activeWeekMinutes.remaining} min left</span>
+                      <span>{activePlanMinutes.remaining} min total left</span>
                     </div>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={regenerateActivePlanSmart}
-                    className="rounded-2xl bg-white px-5 py-3 text-sm font-medium text-[#061427] shadow-lg hover:opacity-90"
-                  >
-                    Uppdatera plan (smart)
-                  </button>
+                  <div className="w-full rounded-3xl border border-white/10 bg-white/5 p-4 shadow-2xl">
+                    <p className="text-xs tracking-wider text-white/60">PLAN SETTINGS</p>
+
+                    <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                      <div>
+                        <label className="text-xs text-white/70">Minutes per study day</label>
+                        <select
+                          value={activeExam.minutesPerStudyDay}
+                          onChange={(e) =>
+                            updateExamById(activeExam.id, {
+                              minutesPerStudyDay: Number(e.target.value),
+                            })
+                          }
+                          className="mt-2 w-full rounded-2xl border border-white/10 bg-white/5 px-3 py-2.5 text-sm text-white outline-none focus:border-white/20 focus:bg-white/10"
+                        >
+                          {[30, 45, 60, 75, 90].map((m) => (
+                            <option key={m} value={m} className="bg-[#061427]">
+                              {m} min
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="text-xs text-white/70">Rest days per week</label>
+                        <select
+                          value={activeExam.restDaysPerWeek}
+                          onChange={(e) =>
+                            updateExamById(activeExam.id, {
+                              restDaysPerWeek: Number(e.target.value) as 0 | 1 | 2 | 3,
+                            })
+                          }
+                          className="mt-2 w-full rounded-2xl border border-white/10 bg-white/5 px-3 py-2.5 text-sm text-white outline-none focus:border-white/20 focus:bg-white/10"
+                        >
+                          {[0, 1, 2, 3].map((n) => (
+                            <option key={n} value={n} className="bg-[#061427]">
+                              {n} day{n === 1 ? "" : "s"}
+                            </option>
+                          ))}
+                        </select>
+                        <p className="mt-2 text-[11px] text-white/50">1=Sun • 2=Sat+Sun • 3=Wed+Sat+Sun</p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-end">
+                    <button
+                      type="button"
+                      onClick={resetActivePlan}
+                      className="w-full rounded-2xl bg-white px-5 py-3 text-sm font-medium text-[#061427] shadow-lg hover:opacity-90"
+                    >
+                      Reset plan
+                    </button>
+                  </div>
                 </div>
               ) : null}
             </div>
 
             {!activeExam ? (
-              <div className="rounded-3xl border border-white/10 bg-white/5 p-8 text-sm text-white/60 shadow-2xl">Välj ett prov för att se veckovyn.</div>
+              <div className="rounded-3xl border border-white/10 bg-white/5 p-8 text-sm text-white/60 shadow-2xl">
+                Choose an exam to see the week view.
+              </div>
             ) : (
               <div className="space-y-4">
-                {/* Week controls */}
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-2">
                     <button
@@ -2076,10 +2399,12 @@ const requirePremium = (source: UpgradeSource) => {
                       disabled={!canGoPrevWeek}
                       className={[
                         "rounded-2xl border px-4 py-2 text-sm shadow-lg transition",
-                        canGoPrevWeek ? "border-white/10 bg-white/5 text-white/85 hover:bg-white/10" : "cursor-not-allowed border-white/5 bg-white/0 text-white/30",
+                        canGoPrevWeek
+                          ? "border-white/10 bg-white/5 text-white/85 hover:bg-white/10"
+                          : "cursor-not-allowed border-white/5 bg-white/0 text-white/30",
                       ].join(" ")}
                     >
-                      ← Förra veckan
+                      ← Previous week
                     </button>
 
                     <button
@@ -2087,7 +2412,7 @@ const requirePremium = (source: UpgradeSource) => {
                       onClick={jumpToThisWeek}
                       className="rounded-2xl border border-white/10 bg-white/5 px-4 py-2 text-sm text-white/85 shadow-lg hover:bg-white/10"
                     >
-                      Denna vecka
+                      This week
                     </button>
 
                     <button
@@ -2096,33 +2421,38 @@ const requirePremium = (source: UpgradeSource) => {
                       disabled={!canGoNextWeek}
                       className={[
                         "rounded-2xl border px-4 py-2 text-sm shadow-lg transition",
-                        canGoNextWeek ? "border-white/10 bg-white/5 text-white/85 hover:bg-white/10" : "cursor-not-allowed border-white/5 bg-white/0 text-white/30",
+                        canGoNextWeek
+                          ? "border-white/10 bg-white/5 text-white/85 hover:bg-white/10"
+                          : "cursor-not-allowed border-white/5 bg-white/0 text-white/30",
                       ].join(" ")}
                     >
-                      Nästa vecka →
+                      Next week →
                     </button>
                   </div>
 
                   <div
                     className={[
                       "rounded-2xl border px-4 py-2 text-sm shadow-lg",
-                      activeWeekContainsExam ? "border-fuchsia-300/25 bg-fuchsia-500/10 text-white/85" : "border-white/10 bg-white/5 text-white/70",
+                      activeWeekContainsExam
+                        ? "border-fuchsia-300/25 bg-fuchsia-500/10 text-white/85"
+                        : "border-white/10 bg-white/5 text-white/70",
                     ].join(" ")}
-                    title={activeWeekContainsExam ? "Denna vecka innehåller provet" : "Veckointervall"}
+                    title={activeWeekContainsExam ? "This week includes the exam" : "Week range"}
                   >
                     {weekLabel(activeExam.currentWeekStartISO)}
-                    {activeWeekContainsExam ? " • PROVVECKA" : ""}
+                    {activeWeekContainsExam ? " • EXAM WEEK" : ""}
                   </div>
                 </div>
 
-                {/* Tabs */}
                 <div className="flex gap-2">
                   <button
                     type="button"
                     onClick={() => setActiveTab("plan")}
                     className={[
                       "rounded-2xl border px-4 py-2 text-sm shadow-lg transition",
-                      activeTab === "plan" ? "border-white/25 bg-white/10 text-white" : "border-white/10 bg-white/5 text-white/70 hover:bg-white/10",
+                      activeTab === "plan"
+                        ? "border-white/25 bg-white/10 text-white"
+                        : "border-white/10 bg-white/5 text-white/70 hover:bg-white/10",
                     ].join(" ")}
                   >
                     Plan
@@ -2133,18 +2463,69 @@ const requirePremium = (source: UpgradeSource) => {
                     onClick={onClickTabFlashcards}
                     className={[
                       "rounded-2xl border px-4 py-2 text-sm shadow-lg transition",
-                      activeTab === "flashcards" ? "border-white/25 bg-white/10 text-white" : "border-white/10 bg-white/5 text-white/70 hover:bg-white/10",
+                      activeTab === "flashcards"
+                        ? "border-white/25 bg-white/10 text-white"
+                        : "border-white/10 bg-white/5 text-white/70 hover:bg-white/10",
                     ].join(" ")}
                   >
-                    Flashcards {!isPremium ? <span className="ml-2 rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-[10px] text-white/70">Premium</span> : null}
+                    Flashcards{" "}
+                    {!isPremium ? (
+                      <span className="ml-2 rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-[10px] text-white/70">
+                        Premium
+                      </span>
+                    ) : null}
                   </button>
                 </div>
 
                 {activeTab === "plan" ? (
                   <div className="rounded-3xl border border-white/10 bg-white/5 shadow-2xl backdrop-blur">
-                    {/* Header row */}
-                    <div className="grid grid-cols-7 border-b border-white/15 bg-[#061427]/75 backdrop-blur">
-                      {activeWeekDays.map((d) => {
+                    {isMobile ? (
+                      <div className="flex items-center justify-between gap-2 border-b border-white/15 bg-[#061427]/60 px-4 py-3">
+                        <button
+                          type="button"
+                          onClick={() => setMobileDayIdx((i) => Math.max(0, i - 1))}
+                          disabled={mobileSafeIdx === 0}
+                          className={[
+                            "rounded-2xl border px-3 py-2 text-xs shadow-lg transition",
+                            mobileSafeIdx === 0
+                              ? "cursor-not-allowed border-white/5 bg-white/0 text-white/30"
+                              : "border-white/10 bg-white/5 text-white/85 hover:bg-white/10",
+                          ].join(" ")}
+                        >
+                          ←
+                        </button>
+
+                        <div className="text-sm text-white/80">
+                          {daysToRender[0] ? formatDayShort(daysToRender[0].dateISO) : ""}
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setMobileDayIdx((i) =>
+                              Math.min((activeWeekDays?.length ?? 1) - 1, i + 1)
+                            )
+                          }
+                          disabled={mobileSafeIdx >= (activeWeekDays?.length ?? 1) - 1}
+                          className={[
+                            "rounded-2xl border px-3 py-2 text-xs shadow-lg transition",
+                            mobileSafeIdx >= (activeWeekDays?.length ?? 1) - 1
+                              ? "cursor-not-allowed border-white/5 bg-white/0 text-white/30"
+                              : "border-white/10 bg-white/5 text-white/85 hover:bg-white/10",
+                          ].join(" ")}
+                        >
+                          →
+                        </button>
+                      </div>
+                    ) : null}
+
+                    <div
+                      className={[
+                        "grid border-b border-white/15 bg-[#061427]/75 backdrop-blur",
+                        isMobile ? "grid-cols-1" : "grid-cols-7",
+                      ].join(" ")}
+                    >
+                      {daysToRender.map((d) => {
                         const today = isToday(d.dateISO);
                         const exam = isExam(d.dateISO);
                         const inRange = dayInActiveRange(d.dateISO);
@@ -2154,23 +2535,51 @@ const requirePremium = (source: UpgradeSource) => {
                         return (
                           <div
                             key={d.dateISO}
-                            className={["px-4 py-3", today ? "bg-white/10" : "", exam ? "bg-fuchsia-500/10" : "", lastStudy ? "bg-amber-500/10" : ""].join(" ")}
+                            className={[
+                              "px-4 py-3",
+                              today ? "bg-white/10" : "",
+                              exam ? "bg-fuchsia-500/10" : "",
+                              lastStudy ? "bg-amber-500/10" : "",
+                            ].join(" ")}
                           >
                             <div className="flex items-center justify-between gap-2">
-                              <p className={["text-xs font-medium", today || exam || lastStudy ? "text-white" : "text-white/70"].join(" ")}>
-                                {formatSwedishDayShort(d.dateISO)}
+                              <p
+                                className={[
+                                  "text-xs font-medium",
+                                  today || exam || lastStudy ? "text-white" : "text-white/70",
+                                ].join(" ")}
+                              >
+                                {formatDayShort(d.dateISO)}
                               </p>
 
                               {rest && inRange ? (
-                                <span className="rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-[10px] font-semibold text-white/70">VILA</span>
+                                <span className="rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-[10px] font-semibold text-white/70">
+                                  REST
+                                </span>
                               ) : null}
 
-                              {today ? <span className="rounded-full bg-white px-2 py-0.5 text-[10px] font-semibold text-[#061427]">IDAG</span> : null}
-                              {exam && !today ? <span className="rounded-full bg-fuchsia-200 px-2 py-0.5 text-[10px] font-semibold text-[#061427]">PROV</span> : null}
-                              {lastStudy && !exam ? <span className="rounded-full bg-amber-200 px-2 py-0.5 text-[10px] font-semibold text-[#061427]">SISTA</span> : null}
+                              {today ? (
+                                <span className="rounded-full bg-white px-2 py-0.5 text-[10px] font-semibold text-[#061427]">
+                                  TODAY
+                                </span>
+                              ) : null}
+
+                              {exam && !today ? (
+                                <span className="rounded-full bg-fuchsia-200 px-2 py-0.5 text-[10px] font-semibold text-[#061427]">
+                                  EXAM
+                                </span>
+                              ) : null}
+
+                              {lastStudy && !exam ? (
+                                <span className="rounded-full bg-amber-200 px-2 py-0.5 text-[10px] font-semibold text-[#061427]">
+                                  LAST
+                                </span>
+                              ) : null}
 
                               {!inRange ? (
-                                <span className="rounded-full border border-white/10 bg-white/0 px-2 py-0.5 text-[10px] font-semibold text-white/40">—</span>
+                                <span className="rounded-full border border-white/10 bg-white/0 px-2 py-0.5 text-[10px] font-semibold text-white/40">
+                                  —
+                                </span>
                               ) : null}
                             </div>
                           </div>
@@ -2178,9 +2587,12 @@ const requirePremium = (source: UpgradeSource) => {
                       })}
                     </div>
 
-                    {/* Body row */}
-                    <div className="grid min-h-[420px] grid-cols-7">
-                      {activeWeekDays.map((d, idx) => {
+                    <div
+                      className={["min-h-[420px]", isMobile ? "" : "grid grid-cols-7"].join(" ")}
+                      onTouchStart={isMobile ? onTouchStart : undefined}
+                      onTouchEnd={isMobile ? onTouchEnd : undefined}
+                    >
+                      {daysToRender.map((d, idx) => {
                         const inRange = dayInActiveRange(d.dateISO);
                         const today = isToday(d.dateISO);
                         const exam = isExam(d.dateISO);
@@ -2199,14 +2611,19 @@ const requirePremium = (source: UpgradeSource) => {
                           ? "bg-white/10"
                           : "bg-white/0";
 
-                        const borderRight = idx === 6 ? "border-r-0" : "border-r border-white/15";
+                        const borderRight = isMobile
+                          ? "border-r-0"
+                          : idx === 6
+                          ? "border-r-0"
+                          : "border-r border-white/15";
+
                         const dayMinutes = computeMinutesForTasks(d.tasks);
                         const dropAllowed = inRange && !rest && !exam && !lastStudy;
 
                         return (
                           <div
                             key={d.dateISO}
-                            className={[borderRight, "p-4 transition", cellBg].join(" ")}
+                            className={[borderRight, isMobile ? "p-5" : "p-4", "transition", cellBg].join(" ")}
                             onDragOver={(e) => {
                               if (dropAllowed) e.preventDefault();
                             }}
@@ -2214,29 +2631,73 @@ const requirePremium = (source: UpgradeSource) => {
                               if (dropAllowed) onDropToDay(e, d.dateISO);
                             }}
                           >
+                            {isMobile ? (
+                              <div className="mb-4 rounded-3xl border border-white/10 bg-white/5 p-4">
+                                <div className="flex items-center justify-between gap-3">
+                                  <div>
+                                    <p className="text-sm font-semibold text-white">
+                                      {formatDayShort(d.dateISO)}
+                                    </p>
+                                    <p className="mt-1 text-xs text-white/50">
+                                      {dayMinutes.total} min planned
+                                    </p>
+                                  </div>
+
+                                  <div className="flex flex-wrap gap-2">
+                                    {today ? (
+                                      <span className="rounded-full bg-white px-2 py-0.5 text-[10px] font-semibold text-[#061427]">
+                                        TODAY
+                                      </span>
+                                    ) : null}
+                                    {exam ? (
+                                      <span className="rounded-full bg-fuchsia-200 px-2 py-0.5 text-[10px] font-semibold text-[#061427]">
+                                        EXAM
+                                      </span>
+                                    ) : null}
+                                    {lastStudy && !exam ? (
+                                      <span className="rounded-full bg-amber-200 px-2 py-0.5 text-[10px] font-semibold text-[#061427]">
+                                        LAST
+                                      </span>
+                                    ) : null}
+                                    {rest && inRange ? (
+                                      <span className="rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-[10px] font-semibold text-white/70">
+                                        REST
+                                      </span>
+                                    ) : null}
+                                  </div>
+                                </div>
+                              </div>
+                            ) : null}
+
                             {!inRange ? (
-                              <p className="text-xs text-white/30">Utanför plan</p>
+                              <p className="text-xs text-white/30">Outside plan</p>
                             ) : rest ? (
                               <div className="rounded-2xl border border-white/10 bg-white/5 p-3">
-                                <p className="text-xs font-medium text-white/80">Vilodag</p>
-                                <p className="mt-1 text-xs text-white/60">Ingen planerad studietid.</p>
+                                <p className="text-xs font-medium text-white/80">Rest day</p>
+                                <p className="mt-1 text-xs text-white/60">No study time scheduled.</p>
                               </div>
                             ) : exam ? (
                               <div className="rounded-2xl border border-white/10 bg-white/5 p-3">
-                                <p className="text-xs font-medium text-white/80">Provdagen</p>
-                                <p className="mt-1 text-xs text-white/60">Inga uppgifter planeras här.</p>
+                                <p className="text-xs font-medium text-white/80">Exam day</p>
+                                <p className="mt-1 text-xs text-white/60">No tasks are planned here.</p>
                               </div>
                             ) : lastStudy ? (
                               <>
                                 <div className="rounded-2xl border border-white/10 bg-white/5 p-3">
-                                  <p className="text-xs font-medium text-white/80">Sista studiedagen</p>
-                                  <p className="mt-1 text-xs text-white/60">Den här dagen hålls lätt. Dra inte in uppgifter här.</p>
+                                  <p className="text-xs font-medium text-white/80">Last study day</p>
+                                  <p className="mt-1 text-xs text-white/60">
+                                    Keep this day light. Don’t drag tasks here.
+                                  </p>
                                 </div>
 
                                 <div className="mt-4 rounded-2xl border border-white/10 bg-white/5 p-3">
-                                  <p className="text-xs font-medium text-white/70">Svagheter (ej avbockat)</p>
+                                  <p className="text-xs font-medium text-white/70">
+                                    Weak spots (unchecked)
+                                  </p>
                                   {weakTopics.length === 0 ? (
-                                    <p className="mt-2 text-xs text-white/60">Inga svagheter kvar.</p>
+                                    <p className="mt-2 text-xs text-white/60">
+                                      No weak spots left.
+                                    </p>
                                   ) : (
                                     <ul className="mt-2 list-disc space-y-1 pl-5 text-xs text-white/75">
                                       {weakTopics.slice(0, 10).map((w) => (
@@ -2249,37 +2710,48 @@ const requirePremium = (source: UpgradeSource) => {
                               </>
                             ) : (
                               <>
-                                <div className="mb-2 flex items-center justify-between">
-                                  <p className="text-[11px] text-white/60">Tid</p>
+                                <div className="mb-3 flex items-center justify-between">
+                                  <p className="text-[11px] text-white/60">Time</p>
                                   <p className="text-[11px] text-white/60">
-                                    {dayMinutes.total} min <span className="text-white/40">• cap {activeExam.minutesPerStudyDay}</span>
+                                    {dayMinutes.total} min{" "}
+                                    <span className="text-white/40">
+                                      • cap {activeExam.minutesPerStudyDay}
+                                    </span>
                                   </p>
                                 </div>
 
                                 {d.tasks.length === 0 ? (
-                                  <p className="text-xs text-white/40">Inga uppgifter</p>
+                                  <p className="text-xs text-white/40">No tasks</p>
                                 ) : (
-                                  <ul className="space-y-2">
+                                  <ul className="space-y-3">
                                     {d.tasks.map((t0) => {
                                       const t = withMinutes(t0);
-                                      const isObs = t.text.trim().startsWith("OBS:");
+                                      const isNote = t.text.trim().startsWith("NOTE:");
 
                                       return (
                                         <li
                                           key={t.id}
                                           onDragOver={(e) => {
-                                            if (dropAllowed && !isObs) e.preventDefault();
+                                            if (dropAllowed && !isNote) e.preventDefault();
                                           }}
                                           onDrop={(e) => {
-                                            if (dropAllowed && !isObs) onDropBeforeTask(e, d.dateISO, t.id);
+                                            if (dropAllowed && !isNote) {
+                                              onDropBeforeTask(e, d.dateISO, t.id);
+                                            }
                                           }}
                                         >
                                           <div
-                                            draggable={!isObs}
-                                            onDragStart={(e) => onDragStartTask(e, { examId: activeExam.id, fromDateISO: d.dateISO, taskId: t.id })}
+                                            draggable={!isNote}
+                                            onDragStart={(e) =>
+                                              onDragStartTask(e, {
+                                                examId: activeExam.id,
+                                                fromDateISO: d.dateISO,
+                                                taskId: t.id,
+                                              })
+                                            }
                                             className={[
-                                              "group flex w-full items-start gap-2 rounded-2xl border px-3 py-2 text-left",
-                                              isObs
+                                              "group flex w-full items-start gap-3 rounded-2xl border px-4 py-3 text-left",
+                                              isNote
                                                 ? "border-fuchsia-200/20 bg-fuchsia-500/10"
                                                 : t.lockedByUser
                                                 ? "border-amber-200/20 bg-amber-500/10"
@@ -2289,37 +2761,58 @@ const requirePremium = (source: UpgradeSource) => {
                                             <button
                                               type="button"
                                               onClick={() => {
-                                                if (!isObs) toggleTask(activeExam.id, d.dateISO, t.id);
+                                                if (!isNote) toggleTask(activeExam.id, d.dateISO, t.id);
                                               }}
-                                              className="mt-0.5 inline-flex h-4 w-4 flex-none items-center justify-center rounded border border-white/30"
-                                              aria-label="Bocka av"
+                                              className="mt-0.5 inline-flex h-5 w-5 flex-none items-center justify-center rounded border border-white/30"
+                                              aria-label="Toggle done"
                                             >
-                                              <span className={["h-2 w-2 rounded-sm", t.done ? "bg-white" : "bg-transparent"].join(" ")} />
+                                              <span
+                                                className={[
+                                                  "h-2.5 w-2.5 rounded-sm",
+                                                  t.done ? "bg-white" : "bg-transparent",
+                                                ].join(" ")}
+                                              />
                                             </button>
 
                                             <span className="min-w-0 flex-1">
-                                              <span className={["block text-xs leading-snug", isObs ? "text-white/85" : t.done ? "text-white/50 line-through" : "text-white/85"].join(" ")}>
+                                              <span
+                                                className={[
+                                                  "block text-sm leading-snug",
+                                                  isNote
+                                                    ? "text-white/85"
+                                                    : t.done
+                                                    ? "text-white/50 line-through"
+                                                    : "text-white/85",
+                                                ].join(" ")}
+                                              >
                                                 {t.text}
                                               </span>
-                                              <span className="mt-1 block text-[11px] text-white/50">
-                                                {t.minutes} min{t.lockedByUser ? " • låst" : ""}
+                                              <span className="mt-1 block text-xs text-white/50">
+                                                {t.minutes} min{t.lockedByUser ? " • locked" : ""}
                                               </span>
                                             </span>
 
-                                            {!isObs ? (
+                                            {!isNote ? (
                                               <>
                                                 <button
                                                   type="button"
-                                                  onClick={() => toggleLockTask(activeExam.id, d.dateISO, t.id)}
-                                                  className="ml-2 rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-[10px] text-white/70 hover:bg-white/10"
-                                                  title={t.lockedByUser ? "Lås upp" : "Lås"}
+                                                  onClick={() =>
+                                                    toggleLockTask(activeExam.id, d.dateISO, t.id)
+                                                  }
+                                                  className="ml-2 rounded-full border border-white/10 bg-white/5 px-2 py-1 text-[10px] text-white/70 hover:bg-white/10"
+                                                  title={t.lockedByUser ? "Unlock" : "Lock"}
                                                 >
                                                   {t.lockedByUser ? "🔒" : "🔓"}
                                                 </button>
 
-                                                <span className="ml-2 select-none text-[11px] text-white/35" title="Dra för att flytta">
-                                                  ⠿
-                                                </span>
+                                                {!isMobile ? (
+                                                  <span
+                                                    className="ml-2 select-none text-[11px] text-white/35"
+                                                    title="Drag to move"
+                                                  >
+                                                    ⠿
+                                                  </span>
+                                                ) : null}
                                               </>
                                             ) : null}
                                           </div>
@@ -2337,28 +2830,28 @@ const requirePremium = (source: UpgradeSource) => {
                   </div>
                 ) : (
                   <div className="rounded-3xl border border-white/10 bg-white/5 p-5 shadow-2xl">
-                    {/* Flashcards: list + study */}
                     {!isPremium ? (
                       <div className="rounded-3xl border border-white/10 bg-white/5 p-6">
                         <p className="text-xs tracking-wider text-white/60">PREMIUM</p>
-                        <h4 className="mt-1 text-lg font-semibold text-white/90">Flashcards är låst</h4>
+                        <h4 className="mt-1 text-lg font-semibold text-white/90">
+                          Flashcards are locked
+                        </h4>
                         <p className="mt-2 text-sm text-white/70">
-                          Uppgradera för att använda AI-flashcards och studymode. (Ja, det här är meningen — du vill driva köp här.)
+                          Upgrade to use AI flashcards and Study Mode.
                         </p>
-<div className="mt-4 flex">
- <button
-  type="button"
-  onClick={() => {
-    setUpgradeSource("tab_flashcards");
-    setShowUpgrade(true);
-  }}
-className="w-1/2 rounded-2xl bg-white px-4 py-3 text-sm font-medium text-[#061427] shadow-lg hover:opacity-90"
->
-  Uppgradera
-</button>
 
-</div>
-
+                        <div className="mt-4 flex">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setUpgradeSource("tab_flashcards");
+                              setShowUpgrade(true);
+                            }}
+                            className="w-1/2 rounded-2xl bg-white px-4 py-3 text-sm font-medium text-[#061427] shadow-lg hover:opacity-90"
+                          >
+                            Upgrade
+                          </button>
+                        </div>
                       </div>
                     ) : (
                       <>
@@ -2368,7 +2861,8 @@ className="w-1/2 rounded-2xl bg-white px-4 py-3 text-sm font-medium text-[#06142
                               <>
                                 <div className="flex items-center justify-between gap-3">
                                   <p className="text-sm text-white/70">
-                                    Rätt: {studyStats.right} • Fel: {studyStats.wrong} • Kvar: {studyQueue.length}
+                                    Right: {studyStats.right} • Wrong: {studyStats.wrong} • Left:{" "}
+                                    {studyQueue.length}
                                   </p>
 
                                   <button
@@ -2376,24 +2870,26 @@ className="w-1/2 rounded-2xl bg-white px-4 py-3 text-sm font-medium text-[#06142
                                     onClick={stopStudyMode}
                                     className="rounded-2xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-white/80 hover:bg-white/10"
                                   >
-                                    Avsluta
+                                    Exit
                                   </button>
                                 </div>
 
                                 <div
                                   className="mt-4 cursor-pointer rounded-3xl border border-white/10 bg-white/5 p-6"
                                   onClick={() => setStudyShowBack((v) => !v)}
-                                  title="Klicka för att vända"
+                                  title="Tap to flip"
                                 >
                                   <p className="text-xs text-white/60">
-                                    {currentStudyCard.topic} • nivå {currentStudyCard.difficulty}
+                                    {currentStudyCard.topic} • level {currentStudyCard.difficulty}
                                   </p>
 
                                   <p className="mt-3 break-words text-lg text-white/90">
-                                    {studyShowBack ? currentStudyCard.back : currentStudyCard.front}
+                                    {studyShowBack
+                                      ? currentStudyCard.back
+                                      : currentStudyCard.front}
                                   </p>
 
-                                  <p className="mt-2 text-xs text-white/50">Klicka för att vända</p>
+                                  <p className="mt-2 text-xs text-white/50">Tap to flip</p>
                                 </div>
 
                                 <div className="mt-4 flex gap-2">
@@ -2402,7 +2898,7 @@ className="w-1/2 rounded-2xl bg-white px-4 py-3 text-sm font-medium text-[#06142
                                     onClick={() => answerStudy("wrong")}
                                     className="flex-1 rounded-2xl border border-rose-300/20 bg-rose-500/10 px-4 py-3 text-sm text-rose-100 hover:bg-rose-500/15"
                                   >
-                                    Fel
+                                    Wrong
                                   </button>
 
                                   <button
@@ -2410,12 +2906,12 @@ className="w-1/2 rounded-2xl bg-white px-4 py-3 text-sm font-medium text-[#06142
                                     onClick={() => answerStudy("right")}
                                     className="flex-1 rounded-2xl border border-emerald-300/20 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-100 hover:bg-emerald-500/15"
                                   >
-                                    Rätt
+                                    Right
                                   </button>
                                 </div>
                               </>
                             ) : (
-                              <p className="text-sm text-white/70">Klart! 🎉</p>
+                              <p className="text-sm text-white/70">Done! 🎉</p>
                             )}
                           </div>
                         ) : (
@@ -2432,19 +2928,20 @@ className="w-1/2 rounded-2xl bg-white px-4 py-3 text-sm font-medium text-[#06142
                               <button
                                 type="button"
                                 onClick={() => {
-  setUpgradeSource("generate_ai");
-  setShowUpgrade(true);
-}}
-
+                                  setUpgradeSource("manage_premium");
+                                  setShowUpgrade(true);
+                                }}
                                 className="rounded-2xl border border-white/10 bg-white/5 px-4 py-2 text-sm text-white/80 hover:bg-white/10"
                               >
-                                Hantera Premium
+                                Manage Premium
                               </button>
                             </div>
 
                             {aiCards.length > 0 ? (
                               <div className="mt-4 rounded-3xl border border-white/10 bg-white/5 p-4">
-                                <p className="text-sm font-semibold text-white/90">Flashcards (klicka för flip)</p>
+                                <p className="text-sm font-semibold text-white/90">
+                                  Flashcards (tap to flip)
+                                </p>
 
                                 <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                                   {aiCards.slice(0, 30).map((c, i) => {
@@ -2457,155 +2954,194 @@ className="w-1/2 rounded-2xl bg-white px-4 py-3 text-sm font-medium text-[#06142
                                         className="rounded-3xl border border-white/10 bg-[#061427]/30 p-4 text-left shadow-lg hover:bg-[#061427]/45"
                                       >
                                         <p className="text-xs text-white/60">
-                                          {c.topic} • nivå {c.difficulty}
+                                          {c.topic} • level {c.difficulty}
                                         </p>
-                                        <p className="mt-2 break-words text-sm font-semibold text-white/90">{flipped ? c.back : c.front}</p>
-                                        <p className="mt-2 text-[11px] text-white/50">{flipped ? "Tryck för fråga" : "Tryck för svar"}</p>
+                                        <p className="mt-2 break-words text-sm font-semibold text-white/90">
+                                          {flipped ? c.back : c.front}
+                                        </p>
+                                        <p className="mt-2 text-[11px] text-white/50">
+                                          {flipped ? "Tap for question" : "Tap for answer"}
+                                        </p>
                                       </button>
                                     );
                                   })}
                                 </div>
                               </div>
                             ) : (
-                              <p className="mt-4 text-sm text-white/60">Inga flashcards än. Skapa dem via knappen under inställningar.</p>
+                              <p className="mt-4 text-sm text-white/60">
+                                No flashcards yet. Create them in Settings.
+                              </p>
                             )}
                           </div>
                         )}
-                      </>
-                    )}
 
-                    {/* Settings */}
-                    <div className="mt-5 rounded-3xl border border-white/10 bg-white/5 shadow-2xl">
-                      <div className="border-b border-white/10 bg-[#061427]/50 px-5 py-4">
-                        <p className="text-xs tracking-wider text-white/60">INSTÄLLNINGAR</p>
-                        <p className="mt-1 text-sm text-white/70">Ändra prov & skapa flashcards</p>
-                      </div>
-
-                      <div className="p-5">
-                        <div className="grid gap-4 lg:grid-cols-12">
-                          <div className="lg:col-span-3">
-                            <label className="text-xs font-medium text-white/70">Ämne</label>
-                            <input
-                              value={activeExam.subject}
-                              onChange={(e) => updateExamById(activeExam.id, { subject: e.target.value })}
-                              className="mt-2 w-full rounded-2xl border border-white/10 bg-white/5 px-3 py-2.5 text-sm text-white outline-none focus:border-white/20 focus:bg-white/10"
-                              type="text"
-                            />
-                          </div>
-
-                          <div className="lg:col-span-3">
-                            <label className="text-xs font-medium text-white/70">Provdatum</label>
-                            <input
-                              value={activeExam.examDateISO}
-                              onChange={(e) => updateExamById(activeExam.id, { examDateISO: e.target.value })}
-                              className="mt-2 w-full rounded-2xl border border-white/10 bg-white/5 px-3 py-2.5 text-sm text-white outline-none focus:border-white/20 focus:bg-white/10"
-                              type="date"
-                            />
-                            <p className="mt-2 text-xs text-white/50">
-                              Ändrar du datum → tryck <span className="text-white/70">Uppdatera plan (smart)</span>.
+                        <div className="mt-5 rounded-3xl border border-white/10 bg-white/5 shadow-2xl">
+                          <div className="border-b border-white/10 bg-[#061427]/50 px-5 py-4">
+                            <p className="text-xs tracking-wider text-white/60">SETTINGS</p>
+                            <p className="mt-1 text-sm text-white/70">
+                              Edit exam & create flashcards
                             </p>
                           </div>
 
-                          <div className="lg:col-span-3">
-                            <label className="text-xs font-medium text-white/70">Minuter per studiedag</label>
-                            <select
-                              value={activeExam.minutesPerStudyDay}
-                              onChange={(e) => updateExamById(activeExam.id, { minutesPerStudyDay: Number(e.target.value) })}
-                              className="mt-2 w-full rounded-2xl border border-white/10 bg-white/5 px-3 py-2.5 text-sm text-white outline-none focus:border-white/20 focus:bg-white/10"
-                            >
-                              {[30, 45, 60, 75, 90].map((m) => (
-                                <option key={m} value={m} className="bg-[#061427]">
-                                  {m} min
-                                </option>
-                              ))}
-                            </select>
-                          </div>
+                          <div className="p-5">
+                            <div className="grid gap-4 lg:grid-cols-12">
+                              <div className="lg:col-span-3">
+                                <label className="text-xs font-medium text-white/70">Subject</label>
+                                <input
+                                  value={activeExam.subject}
+                                  onChange={(e) =>
+                                    updateExamById(activeExam.id, { subject: e.target.value })
+                                  }
+                                  className="mt-2 w-full rounded-2xl border border-white/10 bg-white/5 px-3 py-2.5 text-sm text-white outline-none focus:border-white/20 focus:bg-white/10"
+                                  type="text"
+                                />
+                              </div>
 
-                          <div className="lg:col-span-3">
-                            <label className="text-xs font-medium text-white/70">Vilodagar per vecka</label>
-                            <select
-                              value={activeExam.restDaysPerWeek}
-                              onChange={(e) => updateExamById(activeExam.id, { restDaysPerWeek: Number(e.target.value) as 0 | 1 | 2 | 3 })}
-                              className="mt-2 w-full rounded-2xl border border-white/10 bg-white/5 px-3 py-2.5 text-sm text-white outline-none focus:border-white/20 focus:bg-white/10"
-                            >
-                              {[0, 1, 2, 3].map((n) => (
-                                <option key={n} value={n} className="bg-[#061427]">
-                                  {n} vilodag{n === 1 ? "" : "ar"}
-                                </option>
-                              ))}
-                            </select>
-                            <p className="mt-2 text-xs text-white/50">1=Sön • 2=Lör+Sön • 3=Ons+Lör+Sön</p>
-                          </div>
+                              <div className="lg:col-span-3">
+                                <label className="text-xs font-medium text-white/70">Exam date</label>
+                                <input
+                                  value={activeExam.examDateISO}
+                                  onChange={(e) =>
+                                    updateExamById(activeExam.id, { examDateISO: e.target.value })
+                                  }
+                                  className="mt-2 w-full rounded-xl border border-white/10 bg-white/5 px-2 py-2 text-xs text-white outline-none focus:border-white/20 focus:bg-white/10"
+                                  type="date"
+                                />
+                                <p className="mt-2 text-xs text-white/50">
+                                  Changed the date? Press{" "}
+                                  <span className="text-white/70">Regenerate</span> to rebuild the
+                                  plan.
+                                </p>
+                              </div>
 
-                          <div className="lg:col-span-12">
-                            <label className="text-xs font-medium text-white/70">Vad ska du kunna? (en rad per punkt)</label>
-                            <textarea
-                              value={activeExam.goalsText}
-                              onChange={(e) => updateExamById(activeExam.id, { goalsText: e.target.value })}
-                              className="mt-2 h-24 w-full resize-none rounded-2xl border border-white/10 bg-white/5 px-3 py-2.5 text-sm text-white outline-none focus:border-white/20 focus:bg-white/10"
-                              placeholder={"• ...\n• ..."}
-                            />
-                          </div>
-
-                          {/* AI-knapp + lista */}
-                          <div className="lg:col-span-12">
-                            <div className="flex flex-wrap items-center gap-3">
-                              <button
-                                type="button"
-                                onClick={generateFlashcards}
-                                disabled={aiLoading}
-                                className="rounded-2xl bg-white px-4 py-2 text-sm font-medium text-[#061427] shadow-lg hover:opacity-90 disabled:opacity-50"
-                              >
-                                {aiLoading ? "Skapar..." : "Skapa flashcards (AI)"}
-                              </button>
-
-                              {!isPremium ? (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-  setUpgradeSource("manage_premium");
-  setShowUpgrade(true);
-}}
-
-                                  className="rounded-2xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-white/80 hover:bg-white/10"
+                              <div className="lg:col-span-3">
+                                <label className="text-xs font-medium text-white/70">
+                                  Minutes per study day
+                                </label>
+                                <select
+                                  value={activeExam.minutesPerStudyDay}
+                                  onChange={(e) =>
+                                    updateExamById(activeExam.id, {
+                                      minutesPerStudyDay: Number(e.target.value),
+                                    })
+                                  }
+                                  className="mt-2 w-full rounded-2xl border border-white/10 bg-white/5 px-3 py-2.5 text-sm text-white outline-none focus:border-white/20 focus:bg-white/10"
                                 >
-                                  Uppgradera för AI
-                                </button>
-                              ) : null}
+                                  {[30, 45, 60, 75, 90].map((m) => (
+                                    <option key={m} value={m} className="bg-[#061427]">
+                                      {m} min
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
 
-                              {aiCards.length > 0 ? (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setAiCards([]);
-                                    setFlippedCards(new Set());
-                                    setFlashView("list");
-                                    setStudyQueue([]);
-                                    setStudyShowBack(false);
-                                    setStudyStats({ right: 0, wrong: 0 });
-                                  }}
-                                  className="rounded-2xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-white/80 hover:bg-white/10"
+                              <div className="lg:col-span-3">
+                                <label className="text-xs font-medium text-white/70">
+                                  Rest days per week
+                                </label>
+                                <select
+                                  value={activeExam.restDaysPerWeek}
+                                  onChange={(e) =>
+                                    updateExamById(activeExam.id, {
+                                      restDaysPerWeek: Number(e.target.value) as 0 | 1 | 2 | 3,
+                                    })
+                                  }
+                                  className="mt-2 w-full rounded-2xl border border-white/10 bg-white/5 px-3 py-2.5 text-sm text-white outline-none focus:border-white/20 focus:bg-white/10"
                                 >
-                                  Rensa flashcards
-                                </button>
-                              ) : null}
+                                  {[0, 1, 2, 3].map((n) => (
+                                    <option key={n} value={n} className="bg-[#061427]">
+                                      {n} rest day{n === 1 ? "" : "s"}
+                                    </option>
+                                  ))}
+                                </select>
+                                <p className="mt-2 text-xs text-white/50">
+                                  1=Sun • 2=Sat+Sun • 3=Wed+Sat+Sun
+                                </p>
+                              </div>
 
-                              {aiCards.length > 0 ? (
-                                <button
-                                  type="button"
-                                  onClick={startStudyMode}
-                                  className="rounded-2xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-white/80 hover:bg-white/10"
-                                >
-                                  Starta studymode
-                                </button>
-                              ) : null}
+                              <div className="lg:col-span-12">
+                                <label className="text-xs font-medium text-white/70">
+                                  Goals (one line per goal)
+                                </label>
+                                <textarea
+                                  value={activeExam.goalsText}
+                                  onChange={(e) =>
+                                    updateExamById(activeExam.id, { goalsText: e.target.value })
+                                  }
+                                  className="mt-2 h-24 w-full resize-none rounded-2xl border border-white/10 bg-white/5 px-3 py-2.5 text-sm text-white outline-none focus:border-white/20 focus:bg-white/10"
+                                  placeholder={"• ...\n• ..."}
+                                />
+                              </div>
+
+                              <div className="lg:col-span-12">
+                                <div className="flex flex-wrap items-center gap-3">
+                                  <button
+                                    type="button"
+                                    onClick={generateFlashcards}
+                                    disabled={aiLoading}
+                                    className="rounded-2xl bg-white px-4 py-3 text-sm font-medium text-[#061427] shadow-lg hover:opacity-90 disabled:opacity-50"
+                                  >
+                                    {aiLoading ? "Creating..." : "Create flashcards (AI)"}
+                                  </button>
+
+                                  {!isPremium ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setUpgradeSource("manage_premium");
+                                        setShowUpgrade(true);
+                                      }}
+                                      className="rounded-2xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-white/80 hover:bg-white/10"
+                                    >
+                                      Upgrade for AI
+                                    </button>
+                                  ) : null}
+
+                                  <button
+                                    type="button"
+                                    onClick={regenerateActivePlanSmart}
+                                    className="rounded-2xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-white/80 hover:bg-white/10"
+                                  >
+                                    Regenerate plan
+                                  </button>
+
+                                  {aiCards.length > 0 ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setAiCards([]);
+                                        setFlippedCards(new Set());
+                                        setFlashView("list");
+                                        setStudyQueue([]);
+                                        setStudyShowBack(false);
+                                        setStudyStats({ right: 0, wrong: 0 });
+                                      }}
+                                      className="rounded-2xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-white/80 hover:bg-white/10"
+                                    >
+                                      Clear flashcards
+                                    </button>
+                                  ) : null}
+
+                                  {aiCards.length > 0 ? (
+                                    <button
+                                      type="button"
+                                      onClick={startStudyMode}
+                                      className="rounded-2xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-white/80 hover:bg-white/10"
+                                    >
+                                      Start Study Mode
+                                    </button>
+                                  ) : null}
+                                </div>
+                              </div>
                             </div>
+
+                            <p className="mt-4 text-xs text-white/50">
+                              Drag & drop locks tasks on a date. Exam day and last study day are blocked.
+                            </p>
                           </div>
                         </div>
-
-                        <p className="mt-4 text-xs text-white/50">Drag & drop låser uppgifter på datum. Provdagen och sista studiedagen är blockad.</p>
-                      </div>
-                    </div>
+                      </>
+                    )}
                   </div>
                 )}
               </div>
