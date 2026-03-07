@@ -2293,7 +2293,6 @@ export default function Page() {
                 </p>
                 {activeExam ? (
                   <p className="mt-2 text-xs text-white/50">
-                    Drag & drop locks tasks on a date. Reset plan removes locks.
                   </p>
                 ) : null}
               </div>
