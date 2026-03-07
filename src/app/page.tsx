@@ -1961,7 +1961,6 @@ export default function Page() {
                 <div>
                   <p className="text-xs tracking-wider text-white/60">PROVRÄDDAREN</p>
                   <h1 className="mt-1 text-xl font-semibold tracking-tight">Overview</h1>
-                  <p className="mt-1 text-sm text-white/60">Phase 2 • flashcards + study mode</p>
                 </div>
 
                 <div className="flex items-center gap-2">
